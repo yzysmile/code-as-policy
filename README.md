@@ -22,16 +22,56 @@
             双臂机器人 / VLA 技能
 ```
 
-## 目录结构
+## 项目结构
 
-| 目录 | 内容 |
-|---|---|
-| `rb/` | 机器人服务、闭环抓放、运动检查、命令行客户端和回放页面 |
-| `sail/` | SAILOR 实验调度、Agent 介入、VLA 监测和指标统计 |
-| `vla/` | VLA 观测、结束判定和模型服务启动脚本 |
-| `calib/` | 相机与机器人标定文件 |
-| `docs/` | 任务格式、物体信息和实验设计文档 |
-| `rb/testdata/` | 离线测试使用的图像、掩码和历史任务记录 |
+```text
+llm_grasp/
+│
+├── rb/                              # 机器人执行层：感知、规划、抓放与记录
+│   ├── start_server.sh              # 启动 rb_server，加载本机标定与配置
+│   ├── start_segment.sh             # 启动 SAM 3.1 分割服务
+│   ├── rb_server.py                 # 常驻服务与统一指令入口
+│   ├── rbctl.py                     # 命令行客户端：ping、state、snap、do 等
+│   ├── task_plan.py                 # 校验并转换 VLM 生成的任务计划
+│   ├── pickplace.py                 # 组织抓取、搬运、放置和失败处理流程
+│   ├── approach.py / target.py      # 闭环接近、目标识别与跟踪
+│   ├── estimate.py / grasp_geom.py  # 几何估计、坐标变换与抓取点计算
+│   ├── poses.py / motion.py         # 位姿规划、路径检查与安全运动
+│   ├── dest*.py / opening.py        # 容器、托盘、格位与放置目标处理
+│   ├── vla.py / vla_exec.py         # VLA 任务分段与动作执行
+│   ├── viz.py / viz_page.html       # 实验记录与网页回放
+│   ├── gripper_masks/               # 各机型、各开合宽度的夹爪图像掩码
+│   ├── test_*.py                    # 离线单元测试与回归测试
+│   └── testdata/                    # 测试图像、掩码和历史任务记录
+│
+├── sail/                            # 实验调度层：连接模型与机器人执行层
+│   ├── run_task.sh                  # 统一实验入口，管理布局、条件与确认流程
+│   ├── sail.py                      # a/b/c 等条件调度、Agent 恢复与结束检查
+│   ├── generate_plan.py             # 根据指令和三路图像生成初始任务计划
+│   ├── vla_monitor.py               # VLA 运行期间的周期监测与接管
+│   ├── scene_change.py              # 判断当前场景是否与参考布局一致
+│   ├── relocate_points.py           # 布局复位后校正目标图像坐标
+│   ├── trial_metrics.py             # 汇总成功率、尝试次数和耗时等指标
+│   └── agent_config.json            # VLM / Agent 模型与密钥环境变量配置
+│
+├── vla/                             # VLA 支撑层：模型服务与运行辅助
+│   ├── start_model.sh               # 启动、查看或停止 VLA 模型服务
+│   ├── observation.py               # 发布模型需要的图像与机器人观测
+│   ├── done_detect.py               # 判断 VLA 技能完成、停滞或超时
+│   ├── vla_config.yml               # 模型服务与控制参数
+│   └── upstream/                    # 上游模型推理和通信代码
+│
+├── calib/                           # 相机内外参、手眼变换和运动学标定
+└── docs/                            # 任务格式、物体信息与实验设计文档
+```
+
+三个核心部分的职责如下：
+
+- **`rb/` 负责“怎么安全地执行”**：直接调用机器人、相机和分割服务，将任务计划转换为实际抓放动作，并保存执行记录。
+- **`sail/` 负责“何时规划、何时请求 Agent”**：生成初始计划，按实验条件处理失败、调用 Agent、监测 VLA，最后统计实验结果。
+- **`vla/` 负责“技能模型如何运行”**：管理模型服务、观测和结束判定；机器人动作仍由 `rb/vla_exec.py` 接入执行。
+
+`calib/` 为感知和运动提供空间基准，`docs/` 提供任务与实验说明。运行期生成的图像、视频和结果统一放在 `logs/`，不属于源码目录。
 
 ## 环境准备
 
