@@ -1,0 +1,65 @@
+{
+  "instruction": "把桌面上的东西都放进收纳托盘里",
+  "objects": [
+    {
+      "name": "tray7",
+      "text": [
+        "organizer tray",
+        "tray"
+      ],
+      "point": [
+        583,
+        785
+      ],
+      "height_cm": [
+        10,
+        14
+      ],
+      "model": "tray7"
+    },
+    {
+      "name": "water_bottle",
+      "text": [
+        "water bottle",
+        "plastic bottle"
+      ],
+      "point": [
+        327,
+        589
+      ],
+      "height_cm": [
+        17,
+        23
+      ],
+      "round": true,
+      "force_n": 3
+    },
+    {
+      "name": "small_remote",
+      "text": [
+        "remote",
+        "black remote"
+      ],
+      "point": [
+        263,
+        697
+      ],
+      "height_cm": [
+        1.5,
+        3
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "pick": "water_bottle",
+      "place_in": "tray7"
+    }
+  ],
+  "unable": [
+    {
+      "instruction": "把红色撮箕也放进收纳托盘",
+      "reason": "红色撮箕是 VLA 任务要使用的工具，VLA 用完后会把它放回桌面；而且它的尺寸远大于托盘的格口，放不进去"
+    }
+  ]
+}

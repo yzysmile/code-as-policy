@@ -1,0 +1,339 @@
+{
+ "format": 1,
+ "id": "20261119_r1",
+ "title": "2026-11-19 20:20 托盘第一轮：桌面 5 件放进 tray7（实机放入 3 件，细长遥控器滑进别的格，两个眼镜盒规划失败）",
+ "source": {
+  "run": "20261119_201101__202032_do",
+  "seconds": 171.57,
+  "calib_note": "位置由记录中各臂基座系的坐标经离线测试的标定（CALIB）换算到左臂基座系"
+ },
+ "tray": {
+  "model": "tray7",
+  "xy": [
+   -0.4107,
+   0.2377
+  ],
+  "yaw_deg": 86.7
+ },
+ "objects": [
+  {
+   "name": "bottle",
+   "text": [
+    "plastic bottle",
+    "water bottle"
+   ],
+   "role": "task",
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ],
+   "xy": [
+    -0.333,
+    -0.0761
+   ],
+   "yaw_deg": 0.0,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     17,
+     18.5
+    ],
+    "round": true,
+    "force_n": 3
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "done",
+    "seconds": 53.56,
+    "slot_id": 2,
+    "upright": false,
+    "servo_cm": [
+     4.9,
+     4.7
+    ],
+    "head_cm": [
+     7.8,
+     6.6
+    ],
+    "est_height": 0.15625
+   }
+  },
+  {
+   "name": "blue_case",
+   "text": [
+    "light blue glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ],
+   "xy": [
+    -0.3526,
+    -0.1763
+   ],
+   "yaw_deg": 18.3,
+   "pose_src": "head",
+   "plan": {
+    "height_cm": [
+     3.5,
+     4.5
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 24.38,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     14.3,
+     6.1
+    ],
+    "head_cm": [
+     13.1,
+     5.2
+    ],
+    "servo_cm_recorded": [
+     19.3,
+     5.3
+    ],
+    "error": "PlanError: [left] 搬运路径：24 种抬起 / 释放姿态与中间点的组合都不通过；首选：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 8.3 cm）经过 bottle（已放入 tray）（夹爪本体）；未下发；最后：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 8.3 cm）经过 tv_remote（已放入 tray）（夹爪本体）；未下发（释放姿态的约束：任意朝向：悬挂方向偏离竖直不超过 4.4°（每侧余量 10.1 mm − 2 mm；悬挂长度 10.7 cm 限 4.4°，插入深度 6.6 cm、宽 4.0 cm 限 6.9°））（另试 6 个倾角 "
+   }
+  },
+  {
+   "name": "grey_case",
+   "text": [
+    "grey glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ],
+   "xy": [
+    -0.4623,
+    -0.0426
+   ],
+   "yaw_deg": -70.6,
+   "pose_src": "head",
+   "plan": {
+    "height_cm": [
+     3,
+     4
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 36.36,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     15.8,
+     5.6
+    ],
+    "head_cm": [
+     15.6,
+     5.0
+    ],
+    "error": "PlanError: [left] 搬运路径：12 种抬起 / 释放姿态与中间点的组合都不通过；首选：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 9.6 cm）经过 bottle（已放入 tray）（夹爪本体）；未下发；最后：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 9.6 cm）经过 bottle（已放入 tray）（夹爪本体）；未下发（释放姿态的约束：任意朝向：悬挂方向偏离竖直不超过 6.3°（每侧余量 13.5 mm − 2 mm；悬挂长度 10.5 cm 限 6.3°，插入深度 6.4 cm、宽 2.2 cm 限 10.0°））（另试 6 个倾角 / "
+   }
+  },
+  {
+   "name": "tv_remote",
+   "text": [
+    "tv remote control",
+    "remote control"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ],
+   "xy": [
+    -0.3796,
+    0.4721
+   ],
+   "yaw_deg": -35.5,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     1.5,
+     2.5
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 26.94,
+    "slot_id": 3,
+    "upright": true,
+    "servo_cm": [
+     20.4,
+     4.6
+    ],
+    "head_cm": [
+     19.9,
+     5.0
+    ],
+    "est_height": 0.02
+   }
+  },
+  {
+   "name": "slim_remote",
+   "text": [
+    "black remote control",
+    "remote control"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "xy": [
+    -0.3108,
+    0.5578
+   ],
+   "yaw_deg": -101.2,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     1,
+     2
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 17.1,
+    "slot_id": 6,
+    "upright": false,
+    "servo_cm": [
+     14.8,
+     3.5
+    ],
+    "head_cm": [
+     15.0,
+     3.4
+    ],
+    "est_height": 0.008
+   }
+  },
+  {
+   "name": "tissue",
+   "text": "tissue",
+   "role": "obstacle",
+   "shape": "box",
+   "size": [
+    0.16,
+    0.06,
+    0.09
+   ],
+   "xy": [
+    -0.4602,
+    0.632
+   ],
+   "yaw_deg": -144.6,
+   "pose_src": "obstacle",
+   "plan": {}
+  }
+ ],
+ "tasks": [
+  {
+   "pick": "bottle",
+   "place_in": "tray"
+  },
+  {
+   "pick": "blue_case",
+   "place_in": "tray"
+  },
+  {
+   "pick": "grey_case",
+   "place_in": "tray"
+  },
+  {
+   "pick": "tv_remote",
+   "place_in": "tray"
+  },
+  {
+   "pick": "slim_remote",
+   "place_in": "tray"
+  }
+ ],
+ "actual": {
+  "completed": [
+   "slim_remote",
+   "tv_remote",
+   "bottle"
+  ],
+  "slots": {
+   "slim_remote": 1,
+   "tv_remote": 3,
+   "bottle": 2
+  },
+  "notes": [
+   "slim_remote 记录在格 6，松开时偏离竖直 41°、在沿口以上 3.5 cm 处松开，实际滑进格 1",
+   "bottle 预定格 5 不可达，改放格 2（占用了最大的格）",
+   "blue_case 闭环估计长边 19.3 cm（实测 16.0 cm，+21%），只剩格 5 判为放得进，规划失败",
+   "grey_case 规划失败：释放位 → 下放位经过已放入的 bottle"
+  ],
+  "seconds": 178.6
+ },
+ "expect": {
+  "completed": [
+   "bottle",
+   "blue_case",
+   "grey_case",
+   "tv_remote",
+   "slim_remote"
+  ],
+  "slots": {
+   "bottle": [
+    6
+   ]
+  }
+ },
+ "known_defects": [
+  {
+   "check": "completed",
+   "object": "blue_case",
+   "reason": "回放按修复后的闭环估计（14.3 × 6.1 cm；当时为 19.3 cm，见 servo_now_cm）：各格立起放入的搬运规划仍在每件 40 s 的规划预算内找不到通过的组合（抬起位 → 立起位不可达；实机当时：24 种组合都不通过）"
+  },
+  {
+   "check": "completed",
+   "object": "grey_case",
+   "reason": "实机同类：释放位 → 下放位与已放入格 2 的水瓶干涉（水瓶没有放进圆格 5，占用了最大的格 2）"
+  },
+  {
+   "check": "slot",
+   "object": "bottle",
+   "reason": "实机同类：圆格 5 的释放位不可达，水瓶改放格 2"
+  },
+  {
+   "check": "collision",
+   "reason": "透明水瓶按偏小的闭环估计（直径 ×0.72 ~ 0.86、高度 ×0.80 ~ 0.88）下探时，夹爪本体 / 手指与瓶身接触数毫米（实机上未观察到异常；合成世界为刚体）"
+  },
+  {
+   "check": "registered_top",
+   "object": "slim_remote",
+   "reason": "2026-11-20 起回放中细长遥控器能放入（中心没有可用的逆解时改用偏离中心的抓取点）后暴露，与 20261119_r3 的同名条目相同：平放落在格底的薄物体按立起的高度登记（约 16 cm，高出真实顶端约 14 cm）"
+  },
+  {
+   "check": "slot_unique",
+   "reason": "同上暴露，与 20261119_r3 的同名条目相同：平放在格底的细长遥控器没有使格 2 标记为已占用，水瓶随后也放进格 2"
+  }
+ ]
+}

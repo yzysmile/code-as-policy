@@ -1,0 +1,198 @@
+{
+ "format": 1,
+ "id": "20261119_r2",
+ "title": "2026-11-19 20:29 托盘第二轮：两个眼镜盒指定放进格 0 / 格 4，托盘里已有 3 件（实机两件都规划失败；示教录像证明立起放入可行）",
+ "source": {
+  "run": "20261119_201101__202945_do",
+  "seconds": 89.62,
+  "calib_note": "位置由记录中各臂基座系的坐标经离线测试的标定（CALIB）换算到左臂基座系"
+ },
+ "tray": {
+  "model": "tray7",
+  "xy": [
+   -0.4038,
+   0.231
+  ],
+  "yaw_deg": 86.0
+ },
+ "objects": [
+  {
+   "name": "blue_case",
+   "text": [
+    "light blue glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ],
+   "xy": [
+    -0.3709,
+    -0.1768
+   ],
+   "yaw_deg": 14.7,
+   "pose_src": "head",
+   "plan": {
+    "height_cm": [
+     3.5,
+     4.5
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 55.18,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     15.8,
+     6.5
+    ],
+    "head_cm": [
+     14.2,
+     5.5
+    ],
+    "error": "PlanError: [left] 搬运路径：36 种抬起 / 释放姿态与中间点的组合都不通过；首选：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 9.6 cm）经过 bottle_in_tray（夹爪本体）；未下发；最后：释放位 → 下放位：[left] 直线路径上夹爪（两指间距 9.6 cm）经过 bottle_in_tray（夹爪本体）；未下发（释放姿态的约束：任意朝向：悬挂方向偏离竖直不超过 4.1°（每侧余量 8.4 mm − 2 mm；悬挂长度 8.9 cm 限 4.1°，插入深度 4.8 cm、宽 2.8 cm 限 7.5°））（另试 6 个倾角 / 手腕朝向、4 "
+   }
+  },
+  {
+   "name": "grey_case",
+   "text": [
+    "grey glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ],
+   "xy": [
+    -0.4621,
+    -0.0422
+   ],
+   "yaw_deg": -70.7,
+   "pose_src": "head",
+   "plan": {
+    "height_cm": [
+     3,
+     4
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 28.2,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     16.1,
+     6.2
+    ],
+    "head_cm": [
+     15.7,
+     5.0
+    ],
+    "error": "PlanError: [left] 搬运路径：0 种抬起 / 释放姿态与中间点的组合都不通过；首选：抬起位（倾角 +45°）：容器上方的释放位（TCP 高 35.6 cm）不可达（释放姿态的约束：axis：悬挂方向偏离竖直不超过 4.4°（每侧余量 9.7 mm − 2 mm；悬挂长度 10.1 cm 限 4.4°，插入深度 6.0 cm、宽 3.5 cm 限 7.2°；绕水平横轴不超过 4.4°））（另试 6 个倾角 / 手腕朝向均不通过）；未抓取，机械臂停在预抓取位"
+   }
+  },
+  {
+   "name": "bottle_in_tray",
+   "text": "bottle_in_tray",
+   "role": "inside",
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ],
+   "in_slot": 5,
+   "lean_deg": 0.0,
+   "xy": null,
+   "yaw_deg": null,
+   "pose_src": "truth",
+   "plan": {}
+  },
+  {
+   "name": "tv_remote_in_tray",
+   "text": "tv_remote_in_tray",
+   "role": "inside",
+   "shape": "box",
+   "size": [
+    0.048,
+    0.02,
+    0.2
+   ],
+   "in_slot": 3,
+   "lean_deg": 0.0,
+   "xy": null,
+   "yaw_deg": null,
+   "pose_src": "truth",
+   "plan": {}
+  },
+  {
+   "name": "slim_remote_in_tray",
+   "text": "slim_remote_in_tray",
+   "role": "inside",
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "in_slot": 2,
+   "lean_deg": 25.0,
+   "xy": null,
+   "yaw_deg": null,
+   "pose_src": "truth",
+   "plan": {}
+  }
+ ],
+ "tasks": [
+  {
+   "pick": "blue_case",
+   "place_in": "tray",
+   "slot": 1
+  },
+  {
+   "pick": "grey_case",
+   "place_in": "tray",
+   "slot": 4
+  }
+ ],
+ "actual": {
+  "completed": [],
+  "slots": {},
+  "notes": [
+   "blue_case：格 0 的 36 种组合都不通过（释放位 → 下放位经过 bottle_in_tray），改试格 5 也失败，耗时 55 s",
+   "grey_case：格 4 的释放位不可达，耗时 28 s",
+   "用户示教（drag1119）：两个眼镜盒立起放进格 0 / 格 4 均可行"
+  ],
+  "seconds": 96.8
+ },
+ "expect": {
+  "completed": [
+   "blue_case",
+   "grey_case"
+  ],
+  "slots": {
+   "blue_case": [
+    1
+   ],
+   "grey_case": [
+    4
+   ]
+  }
+ },
+ "known_defects": [
+  {
+   "check": "carry_dq",
+   "object": "grey_case",
+   "reason": "2026-12-03 起立起放入可抬高后松开（pickplace.REL_DROP_RIM），格 4 的序列可行，但夹持期间关节目标累计变化约 320°，超过判定上限 300°（此前该件规划预算耗尽、没有放入）"
+  }
+ ]
+}

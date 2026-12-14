@@ -1,0 +1,734 @@
+"""SAIL 调度的离线测试；FakeTransport 不连接机器人，FakeAgent 不调用网络。
+
+执行层（rb/）自身的行为（cmd_do 的 recovery_mode、失败分类、vla_stop）由 rb/ 下的测试覆盖，这里只测调度器。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import socket
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+
+import sail
+import signals                                   # rb/signals.py（import sail 时已把 rb/ 加入 sys.path）
+
+
+PLAN = {
+    "instruction": "把积木放进托盘",
+    "objects": [
+        {"name": "tray", "point": [640, 520], "model": "tray7"},
+        {"name": "block", "point": [400, 600], "text": "wooden block", "height_cm": [3, 5]},
+    ],
+    "tasks": [{"pick": "block", "place_in": "tray"}],
+}
+
+
+def failure(name="block", kind="approach_path_infeasible", trigger="internal_recovery_exhausted"):
+    return {"name": name, "arm": "left", "error": "接近路径不可行", "kind": "plan", "failure_type": kind,
+            "terminal": True, "trigger": trigger, "details": {"blockers": []}}
+
+
+def result(completed=(), failed=(), **kw):
+    return {"accepted": True, "completed": list(completed), "failed": list(failed), "results": [],
+            "occupancy": {}, "error": None, "seconds": 1.0, **kw}
+
+
+def rejected(stage, errors, plan=PLAN, **kw):
+    """rb_server 的 do 在运动之前被拒绝时的返回值：自带 failed（signals.rejected，类型 <stage>_rejected，trigger rejected）。"""
+    return {"accepted": False, "stage": stage, "errors": list(errors), "failed": signals.rejected(plan, stage, errors),
+            "timing": {"t_request": 1.0, "t_end": 1.1}, "recovery_mode": "internal", **kw}
+
+
+class FakeTransport:
+    def __init__(self, results=()):
+        self.results = [copy.deepcopy(r) for r in results]
+        self.calls = []
+
+    def __call__(self, req):
+        self.calls.append(copy.deepcopy(req))
+        cmd = req["cmd"]
+        if cmd == "snap":
+            return {"snap_id": f"s{sum(c['cmd'] == 'snap' for c in self.calls):03d}", "files": {}}
+        if cmd == "state":
+            return {"left": {"joints": [0] * 7}, "right": {"joints": [0] * 7}}
+        if cmd == "do":
+            assert self.results, "没有剩余的 do 结果"
+            return self.results.pop(0)
+        return {"executed": req.get("execute", False), "command": cmd}
+
+
+class FakeAgent:
+    def __init__(self, actions):
+        self.actions = [copy.deepcopy(a) for a in actions]
+        self.messages = []
+
+    def decide(self, messages):
+        self.messages.append(copy.deepcopy(messages))
+        assert self.actions, "没有剩余的 Agent 动作"
+        return self.actions.pop(0), {"model": "fake", "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+
+def action(name, **params):
+    return {"action": name, "params": params, "reason": "test"}
+
+
+def test_socket_transport_uses_real_unix_json_envelope():
+    # 不用 pytest 的 tmp_path：macOS 上它的路径超过 AF_UNIX 的 104 字节上限（bind 抛出 OSError: AF_UNIX path too long）
+    tmp = tempfile.TemporaryDirectory(prefix="sail")
+    address = str(Path(tmp.name) / "s.sock")
+    received = []
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(address)
+    server.listen(1)
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            data = b""
+            while not data.endswith(b"\n"):
+                data += conn.recv(65536)
+            received.append(json.loads(data))
+            conn.sendall(b'{"ok":true,"data":{"accepted":true}}\n')
+        server.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    out = sail.SocketTransport(address, 2.0)({"cmd": "do", "execute": False})
+    thread.join(timeout=2)
+    tmp.cleanup()
+    assert out == {"accepted": True} and received[0]["cmd"] == "do"
+    assert not thread.is_alive()
+
+
+def test_parse_action_accepts_fence_and_rejects_invalid():
+    assert sail.parse_action('```json\n{"action":"give_up","params":{"reason":"x"}}\n```')["action"] == "give_up"
+    with pytest.raises(sail.SailError):
+        sail.parse_action("not json")
+    with pytest.raises(sail.SailError):
+        sail.parse_action('{"params":{}}')
+
+
+def test_condition_a_keeps_internal_recovery_and_never_calls_agent(tmp_path):
+    transport = FakeTransport([result(completed=["block"])])
+    runner = sail.SailRunner(PLAN, "a", transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["completed"] == ["block"] and out["agent_calls"] == {}
+    assert transport.calls[0]["recovery_mode"] == "internal"
+    assert len(transport.calls) == 1
+
+
+def test_do_request_carries_trial_and_execution_ids(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("change_slot", slot=2)])
+    sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True, trial_id="t1").run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert [(c["trial_id"], c["execution_id"]) for c in dos] == [("t1", "exec_0001"), ("t1", "exec_0002")]
+    assert all(c["vla_observe"] is False for c in dos)
+
+
+def test_plan_only_b_does_not_require_agent(tmp_path):
+    transport = FakeTransport([result()])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", transport=transport, out=tmp_path, execute=False)
+    assert runner.run()["agent_calls"] == {}
+    assert transport.calls[0]["execute"] is False
+
+
+def test_condition_b_recovers_terminal_failure_with_typed_message(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("change_slot", slot=2)])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["completed"] == ["block"] and out["failed"] == []
+    assert out["agent_calls"] == {"block": 1}
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    # 初次执行按条件 b 开启内部恢复；Agent 的恢复动作引起的执行不做内部重试 / 换臂（AGENT_RECOVERY_MODE），每次调用只尝试一次
+    assert len(dos) == 2 and [c["recovery_mode"] for c in dos] == ["internal", sail.AGENT_RECOVERY_MODE]
+    assert dos[1]["plan"]["tasks"][0]["slot"] == 2
+    text = json.dumps(agent.messages[0], ensure_ascii=False)
+    assert "approach_path_infeasible" in text and "内部恢复" not in text
+
+
+def test_untyped_is_explicit_real_execution_configuration(tmp_path):
+    transport = FakeTransport([result(failed=[failure()])])
+    agent = FakeAgent([action("give_up", reason="stop")])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True, message_mode="untyped")
+    out = runner.run()
+    text = agent.messages[0][1]["content"][0]["text"]
+    assert out["failed"] == ["block"]
+    assert '"stopped": true' in text.lower()
+    assert "approach_path_infeasible" not in text and "接近路径不可行" not in text
+
+
+def test_condition_e_uses_immediate_mode_and_stops_on_give_up(tmp_path):
+    transport = FakeTransport([result(failed=[failure(trigger="first_typed_failure")], recovery_mode="immediate")])
+    agent = FakeAgent([action("give_up", reason="unsafe")])
+    runner = sail.SailRunner(PLAN, "e", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["failed"] == ["block"]
+    assert transport.calls[0]["recovery_mode"] == "immediate"
+
+
+def test_condition_e_resumes_remaining_objects_after_recovery(tmp_path):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"].append({"name": "cup", "point": [500, 600], "height_cm": [8, 12]})
+    plan["tasks"].append({"pick": "cup", "place_in": "tray"})
+    transport = FakeTransport([
+        result(failed=[failure(trigger="first_typed_failure")], recovery_mode="immediate"),
+        result(completed=["block"], recovery_mode="immediate"),
+        result(completed=["cup"], recovery_mode="immediate"),
+    ])
+    agent = FakeAgent([action("change_slot", slot=2)])
+    runner = sail.SailRunner(plan, "e", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["completed"] == ["block", "cup"] and out["remaining"] == []
+    assert len([c for c in transport.calls if c["cmd"] == "do"]) == 3
+
+
+def test_direct_recovery_removes_stale_obstacle_before_remaining_code(tmp_path):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"].append({"name": "cup", "point": [500, 600], "height_cm": [8, 12]})
+    plan["tasks"].append({"pick": "cup", "place_in": "tray"})
+    transport = FakeTransport([
+        result(failed=[failure(trigger="first_typed_failure")], recovery_mode="immediate"),
+        result(completed=["cup"], recovery_mode="immediate"),
+    ])
+    agent = FakeAgent([action("direct_control", goal="put block in tray"), action("done", reason="placed")])
+    # 直控只在 b 的逐件介入中可用（条件 e 不含直控）
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    final_do = [c for c in transport.calls if c["cmd"] == "do"][-1]
+    assert out["completed"] == ["block", "cup"]
+    assert "block" not in {o["name"] for o in final_do["plan"]["objects"]}
+
+
+def test_holding_error_stops_without_agent_call(tmp_path):
+    err = dict(failure(), holding=True)
+    transport = FakeTransport([result(failed=[failure()], error=err)])
+    agent = FakeAgent([])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["failed"] == ["block"] and out["agent_calls"] == {}
+    assert not agent.messages
+
+
+def test_move_blocker_moves_blocker_then_retries_original(tmp_path):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"].append({"name": "bottle", "point": [500, 600], "height_cm": [15, 20]})
+    transport = FakeTransport([
+        result(failed=[failure()]), result(completed=["bottle"]), result(completed=["block"]),
+    ])
+    agent = FakeAgent([action("move_blocker", blocker="bottle", place_in="tray", slot=1)])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert out["completed"] == ["block"]
+    assert dos[1]["plan"]["tasks"] == [{"pick": "bottle", "place_in": "tray", "slot": 1}]
+    assert dos[2]["plan"]["tasks"][0]["pick"] == "block"
+    assert "bottle" not in {o["name"] for o in dos[2]["plan"]["objects"]}
+
+
+@pytest.mark.parametrize("skill_action", ["operation_skill", "vla_skill"])
+def test_vla_skill_action_uses_registered_skill(tmp_path, skill_action):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1]["name"] = "tablet"
+    plan["tasks"][0]["pick"] = "tablet"
+    transport = FakeTransport([result(failed=[failure("tablet")]), result(completed=["tablet"])])
+    agent = FakeAgent([action(skill_action, skill="tablet"), action("done", reason="placed")])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["completed"] == ["tablet"]
+    assert [c for c in transport.calls if c["cmd"] == "do"][-1]["plan"]["tasks"][0]["vla"] == "tablet"
+
+
+def test_skill_cards_read_vla_registry_of_rb():
+    cards = sail.SailRunner.skill_cards()
+    assert set(cards["vla"]) == {"tablet", "tissue"}            # rb/vla_tasks.json 中登记的任务
+    assert cards["vla"]["tissue"]["slot"] == 5 and cards["vla"]["tablet"]["slot"] == 7
+
+
+def test_replan_updates_task_and_object(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("replan", task={"slot": 3}, object={"grasp_part": "edge", "force_n": 3})])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    assert runner.run()["completed"] == ["block"]
+    req = [c for c in transport.calls if c["cmd"] == "do"][-1]
+    assert req["plan"]["tasks"][0]["slot"] == 3
+    obj = next(o for o in req["plan"]["objects"] if o["name"] == "block")
+    assert obj["grasp_part"] == "edge" and obj["force_n"] == 3
+
+
+def test_replan_accepts_slots_upright_and_approach(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("replan", task={"slots": [3, 4], "upright": True}, object={"approach": "side"})])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    assert runner.run()["completed"] == ["block"]
+    req = [c for c in transport.calls if c["cmd"] == "do"][-1]
+    assert req["plan"]["tasks"][0]["slots"] == [3, 4] and req["plan"]["tasks"][0]["upright"] is True
+    assert next(o for o in req["plan"]["objects"] if o["name"] == "block")["approach"] == "side"
+    guide = json.loads(agent.messages[0][1]["content"][0]["text"].split("\n", 1)[1])["action_field_guide"]
+    assert {"slots", "upright"} <= set(guide["replan.task"]) and "approach" in guide["replan.object"]
+
+
+def test_replan_cannot_set_upright_against_the_tray_place_rule(tmp_path):
+    """Agent 的 replan.task 写的 upright 与托盘模型的放置规则相反时判为无效动作：不执行，原因反馈给 Agent，它在调用预算内重新决策。
+    2026-12-01 14:35 实机：纸巾包按偏低的高度算得过宽、规则又不许立起而没有放入，Agent 写了 "upright": true（并把高度改成 [3, 5] cm），
+    纸巾包被立起放进左侧的大格（当时编号为 2 号格，2026-12-01 16:03 起为 5 号格）。这里第一个动作被拒（高度的改写也不生效），第二个动作只改高度，照常执行；没有规则的物体见上一个用例。"""
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1] = {"name": "tissue_pack", "point": [400, 600], "text": "tissue pack", "height_cm": [4, 8], "soft": True}
+    plan["tasks"] = [{"pick": "tissue_pack", "place_in": "tray"}]
+    transport = FakeTransport([result(failed=[failure("tissue_pack", "no_free_placement_slot")]), result(completed=["tissue_pack"])])
+    agent = FakeAgent([action("replan", task={"upright": True}, object={"height_cm": [3, 5]}),
+                       action("replan", object={"height_cm": [9, 10]})])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    assert runner.run()["completed"] == ["tissue_pack"]
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert len(dos) == 2 and "upright" not in dos[-1]["plan"]["tasks"][0], dos[-1]["plan"]["tasks"]
+    assert next(o for o in dos[-1]["plan"]["objects"] if o["name"] == "tissue_pack")["height_cm"] == [9, 10]
+    fb = json.dumps(agent.messages[1], ensure_ascii=False)
+    assert "不得立起" in fb and "不能把 upright 改成 true" in fb, fb[:2000]
+
+
+def test_direct_control_condition_d_executes_tools_until_done(tmp_path):
+    transport = FakeTransport()
+    agent = FakeAgent([action("move_p", arm="left", pose=[-0.4, 0, 0.3, 0, 1.5, 0]), action("done", reason="reached")])
+    runner = sail.SailRunner(PLAN, "d", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    moves = [c for c in transport.calls if c["cmd"] == "ru_move_p"]
+    assert moves[0]["execute"] is True
+    assert out["completed"] == ["block"] and out["agent_calls"] == {"direct": 2}
+    assert out["direct"]["ok"] is True
+
+
+def test_second_recovery_keeps_latest_task_parameters(tmp_path):
+    transport = FakeTransport([
+        result(failed=[failure()]), result(failed=[failure()]), result(completed=["block"]),
+    ])
+    agent = FakeAgent([action("change_slot", slot=2), action("replan")])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert out["completed"] == ["block"] and out["agent_calls"] == {"block": 2}
+    assert dos[1]["plan"]["tasks"][0]["slot"] == 2
+    assert dos[2]["plan"]["tasks"][0]["slot"] == 2
+
+
+def test_agent_call_budget_is_enforced(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(failed=[failure()])])
+    agent = FakeAgent([action("replan")])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True, max_calls_per_item=1)
+    out = runner.run()
+    assert out["failed"] == ["block"] and out["agent_calls"] == {"block": 1}
+
+
+def test_scheduler_failure_types_are_consistent_with_signals():
+    # 调度器自身产生的（Agent 一侧）类型不与执行器的重名；调度器为 skipped 归类所用的类型与兜底类型都在执行器的词表中
+    assert not set(sail.AGENT_FAILURE_TYPES) & set(signals.FAILURE_TYPES)
+    skipped = {"skipped": [{"name": "a", "reason": "工作空间之外", "arms": {}}, {"name": "b", "reason": "顶部下抓的各候选姿态都不可行"}]}
+    types = {e["failure_type"] for e in sail.SailRunner._events(skipped)}
+    types.add(sail.SailRunner._event("c", {})["failure_type"])
+    assert types <= set(signals.FAILURE_TYPES)
+    # 选臂预检的原因按类别计数（2026-12-01 起不含“逆解”二字）：仍归为接近不可行，与此前“各接近姿态的抓取位都没有逆解”相同
+    new = {"skipped": [{"name": "d", "reason": "left：各接近姿态的抓取位都不可行（110 个候选：TCP 单次位移超过上限 110）"}]}
+    assert [e["failure_type"] for e in sail.SailRunner._events(new)] == ["approach_path_infeasible"]
+
+
+def test_vla_monitor_is_configurable_and_cancelled(tmp_path, monkeypatch):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1]["name"] = "tablet"
+    plan["tasks"][0].update(pick="tablet", vla="tablet")
+    transport = FakeTransport([result(completed=["tablet"])])
+
+    def ping_transport(req):
+        if req["cmd"] == "ping":
+            return {"out": str(tmp_path)}
+        return transport(req)
+
+    created = []
+
+    class Monitor:
+        completed = True
+
+        def __init__(self, agent, transport_, root, interval_s, log, **kw):
+            self.calls, self.triggered = 2, False
+            self.started = False
+            created.append(Path(root))
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.started = False
+            created.append("stopped")
+
+    monkeypatch.setattr(sail, "VlaAgentMonitor", Monitor)
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=FakeAgent([]), transport=ping_transport, out=tmp_path / "out",
+                             execute=True, vla_monitor=True, vla_monitor_interval_s=2.5)
+    out = runner.run()
+    req = next(c for c in transport.calls if c["cmd"] == "do")
+    assert req["vla_observe"] is True and created == [tmp_path / "vla", "stopped"]   # 观测目录：<ping 的 out>/vla
+    assert out["vla_monitor"] and out["vla_monitor_interval_s"] == 2.5 and out["vla_monitor_calls"] == 2
+    with pytest.raises(ValueError):
+        sail.SailRunner(PLAN, "a", transport=transport, out=tmp_path, execute=True, vla_monitor=True)
+
+
+def test_vla_agent_done_stops_without_failure_recovery(tmp_path, monkeypatch):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1]["name"] = "tablet"
+    plan["tasks"][0].update(pick="tablet", vla="tablet")
+    err = {"name": "tablet", "error": "VLA aborted", "vla": True}
+    transport = FakeTransport([result(failed=[failure("tablet")], error=err)])
+
+    def ping_transport(req):
+        return {"out": str(tmp_path)} if req["cmd"] == "ping" else transport(req)
+
+    class Monitor:
+        completed, triggered, calls = True, True, 1
+
+        def __init__(self, *args, **kw):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(sail, "VlaAgentMonitor", Monitor)
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=FakeAgent([]), transport=ping_transport, out=tmp_path / "out",
+                             execute=True, vla_monitor=True)
+    out = runner.run()
+    assert out["completed"] == ["tablet"] and out["failed"] == [] and out["remaining"] == []
+    assert out["vla_monitor_takeovers"] == 1
+
+
+def test_v0_uses_one_final_agent_judgment_without_periodic_monitoring(tmp_path):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1]["name"] = "tablet"
+    plan["tasks"][0].update(pick="tablet", vla="tablet")
+    transport = FakeTransport([result(completed=["tablet"], segments=[{"kind": "vla", "task": plan["tasks"][0]}])])
+    agent = FakeAgent([action("done", reason="goal reached")])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True, vla_monitor=False)
+    out = runner.run()
+    assert out["completed"] == ["tablet"] and out["failed"] == []
+    assert out["vla_monitor_calls"] == 0 and out["vla_final_calls"] == 1
+
+
+def test_final_agent_rejection_enters_normal_recovery(tmp_path):
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1]["name"] = "tablet"
+    plan["tasks"][0].update(pick="tablet", vla="tablet")
+    transport = FakeTransport([result(completed=["tablet"], segments=[{"kind": "vla", "task": plan["tasks"][0]}])])
+    agent = FakeAgent([action("continue"), action("give_up", reason="incomplete")])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True, vla_monitor=False)
+    out = runner.run()
+    assert out["completed"] == [] and out["failed"] == ["tablet"]
+    assert out["vla_final_calls"] == 1 and out["agent_calls"] == {"tablet": 1}
+
+
+def test_experiment_artifacts_preserve_full_plan_state_timing_and_ids(tmp_path):
+    transport = FakeTransport([
+        result(failed=[failure()], timing={"t_request": 1.0, "t_end": 2.0}),
+        result(completed=["block"], timing={"t_request": 3.0, "t_end": 5.0}),
+    ])
+    agent = FakeAgent([action("change_slot", slot=2)])
+    runner = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path,
+                             execute=True, trial_id="layout03_b_run02", layout_id="layout03")
+    out = runner.run()
+    assert out["layout_id"] == "layout03" and out["completed"] == ["block"]
+
+    events = [json.loads(line) for line in runner.log_path.read_text().splitlines()]
+    assert len({event["event_id"] for event in events}) == len(events)
+    assert all(event["layout_id"] == "layout03" for event in events)
+    assert next(event for event in events if event["event"] == "run_start")["plan"] == PLAN
+    observation = next(event for event in events if event["event"] == "observation")
+    assert observation["state"]["left"]["joints"] == [0] * 7
+    agent_action = next(event for event in events if event["event"] == "agent_action")
+    assert agent_action["item_id"] == agent_action["object_name"] == "block"
+
+    requests = [event for event in events if event["event"] == "code_request"]
+    results = [event for event in events if event["event"] == "code_result"]
+    assert len(requests) == len(results) == 2
+    assert requests[0]["plan"] == PLAN
+    assert all(Path(event["plan_path"]).is_file() for event in requests)
+    assert all(Path(event["result_path"]).is_file() for event in results)
+    assert results[0]["timing"]["t_end"] == 2.0 and results[1]["timing"]["t_end"] == 5.0
+    first_result = json.loads(Path(results[0]["result_path"]).read_text())
+    assert first_result["timing"] == {"t_request": 1.0, "t_end": 2.0}
+
+    plan_files = sorted((tmp_path / "plans").glob("exec_*_plan.json"))
+    assert len(plan_files) == 2
+    second_plan = json.loads(plan_files[1].read_text())
+    assert second_plan["tasks"][0]["slot"] == 2
+
+
+def test_condition_a_summary_marks_terminal_failures_as_failed(tmp_path):
+    transport = FakeTransport([result(failed=[failure()])])
+    runner = sail.SailRunner(PLAN, "a", transport=transport, out=tmp_path, execute=True)
+    out = runner.run()
+    assert out["failed"] == ["block"] and out["remaining"] == []
+    assert out["agent_calls"] == {}
+
+
+def test_rec_notes_are_forwarded_only_for_socket_transport(tmp_path):
+    transport = FakeTransport([result(completed=["block"])])
+    runner = sail.SailRunner(PLAN, "a", transport=transport, out=tmp_path, execute=True)
+    runner.run()
+    assert not runner.rec_notes and not [c for c in transport.calls if c["cmd"] == "rec_note"]
+
+    class Socketish(sail.SocketTransport):
+        def __init__(self):
+            super().__init__("/nonexistent.sock", 1.0)
+            self.fake = FakeTransport([result(completed=["block"])])
+
+        def __call__(self, req):
+            return self.fake(req)
+
+    sock = Socketish()
+    runner = sail.SailRunner(PLAN, "a", transport=sock, out=tmp_path / "s", execute=True, trial_id="t9")
+    runner.run()
+    notes = [c for c in sock.fake.calls if c["cmd"] == "rec_note"]
+    assert notes and {n["trial_id"] for n in notes} == {"t9"}
+    assert [n["kind"] for n in notes][0] == "run_start" and notes[-1]["kind"] == "run_end"
+    code_req = next(n for n in notes if n["kind"] == "code_request")
+    assert code_req["data"]["tasks"] == ["block"] and "plan" not in code_req["data"]
+
+
+def test_openai_agent_supports_ark_thinking_configuration(monkeypatch):
+    captured = {}
+
+    def request(url, api_key, timeout, body):
+        captured["url"] = url
+        captured["body"] = body
+        return {"choices": [{"message": {"content": '{"action":"give_up","params":{},"reason":"stop"}'}}]}
+
+    monkeypatch.setenv("ARK_API_KEY", "offline-test-key")
+    monkeypatch.setattr(sail.gp, "_request_json", request)
+    agent = sail.OpenAIAgent("doubao-seed-2-1-pro-260915", "https://ark.cn-beijing.volces.com/api/v3",
+                             "ARK_API_KEY", thinking={"type": "disabled"}, stream=False)
+    agent.decide([])
+    assert captured["url"] == "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+    assert captured["body"]["model"] == "doubao-seed-2-1-pro-260915"
+    assert captured["body"]["thinking"] == {"type": "disabled"}
+
+
+def test_openai_agent_default_timeout_covers_thinking_responses(monkeypatch):
+    """2026-12-02 11:56：条件 d 的 Agent 请求读超时 60 s（3 次共 180 s）使直控 0 步结束；缺省改为 300 s，可由 --agent-timeout 改。"""
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    seen = []
+    monkeypatch.setattr(sail, "stream_chat", lambda url, key, timeout, body, on_chunk=None: seen.append(timeout) or
+                        {"choices": [{"message": {"content": '{"action":"give_up","params":{},"reason":"x"}'}}]})
+    sail.OpenAIAgent("m").decide([])
+    sail.OpenAIAgent("m", timeout=120).decide([])
+    assert seen == [300.0, 120.0] and sail.AGENT_TIMEOUT_S == 300.0
+
+
+def test_openai_agent_requires_key_from_environment(monkeypatch):
+    monkeypatch.delenv("SAIL_TEST_MISSING_KEY", raising=False)
+    with pytest.raises(sail.SailError, match="SAIL_TEST_MISSING_KEY"):
+        sail.OpenAIAgent("m", "https://example.invalid/v1", "SAIL_TEST_MISSING_KEY")
+
+
+def test_last_allowed_call_is_not_presented_as_exhausted_budget(tmp_path):
+    # 2026-12-01：Agent 在第 2 次（最后一次可用）调用上看到 used 2 / max 2，以“预算已用尽”为由 give_up
+    transport = FakeTransport([result(failed=[failure()]), result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("replan"), action("replan")])
+    out = sail.SailRunner(PLAN, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    assert out["completed"] == ["block"]
+    budgets = []
+    for messages in agent.messages:
+        text = messages[1]["content"][0]["text"]
+        budgets.append(json.loads(text.split("\n", 1)[1])["agent_call_budget"])
+    assert [(b["this_call"], b["remaining_after_this_call"]) for b in budgets] == [(1, 1), (2, 0)]
+    assert all("used" not in b for b in budgets)
+    assert "不是 give_up 的理由" in agent.messages[0][0]["content"]
+
+
+def test_agent_reasks_once_when_output_is_not_json(monkeypatch):
+    # 2026-12-01 15:05：Agent 输出的引号、冒号为全角字符，解析失败后直接按 Agent 不可用结束
+    monkeypatch.setenv("LLM_API_KEY", "k")
+    replies = ['{“action”：“replan”，“params”：{}}', '{"action": "replan", "params": {"object": {"approach": "top"}}}']
+    bodies = []
+
+    def fake_request(url, key, timeout, body=None):
+        bodies.append(copy.deepcopy(body))
+        return {"choices": [{"message": {"content": replies[len(bodies) - 1]}}], "usage": {}}
+
+    monkeypatch.setattr(sail.gp, "_request_json", fake_request)
+    agent = sail.OpenAIAgent("m", stream=False)
+    act, _ = agent.decide([{"role": "user", "content": "x"}])
+    assert act["action"] == "replan" and act["params"]["object"]["approach"] == "top"
+    assert agent.last_output == replies[1]                      # 最终输出为重新输出的那一次（落盘为 <调用>_response.txt）
+    assert len(bodies) == 2 and bodies[1]["messages"][-2] == {"role": "assistant", "content": replies[0]}
+    assert "半角" in bodies[1]["messages"][-1]["content"]
+
+    replies[1] = "still not json"
+    bodies.clear()
+    with pytest.raises(sail.SailError):
+        agent.decide([{"role": "user", "content": "x"}])
+    assert len(bodies) == 2 and agent.last_output == "still not json"
+
+
+def test_plan_with_two_picked_objects_at_the_same_point_is_rejected():
+    # 2026-12-01 16:28：VLM 把白色遥控器的 point 写成与细长黑遥控器相同，两件登记在同一位置，互相挡住，都没有抓取
+    gp = sail.gp
+    plan = {"instruction": "x", "objects": [
+        {"name": "tray", "text": ["organizer tray"], "point": [564, 698], "height_cm": [10, 13], "model": "tray7"},
+        {"name": "thin_remote", "text": ["remote control"], "point": [990, 692], "height_cm": [1.3, 2.5]},
+        {"name": "white_remote", "text": ["white remote"], "point": [990, 692], "height_cm": [1.5, 3]}],
+        "tasks": [{"pick": "thin_remote", "place_in": "tray"}, {"pick": "white_remote", "place_in": "tray"}]}
+    errs = gp.same_point_errors(plan)
+    assert len(errs) == 1 and "thin_remote" in errs[0] and "white_remote" in errs[0]
+    plan["objects"][2]["point"] = [890, 758]
+    assert gp.same_point_errors(plan) == []
+    plan["objects"][2]["point"] = [564, 698]            # 与容器（不是被抓物体）的 point 相同不在此检查
+    assert gp.same_point_errors(plan) == []
+
+
+def test_agent_message_marks_occupied_slots(tmp_path):
+    transport = FakeTransport([result(failed=[failure()]), result(completed=["block"])])
+    agent = FakeAgent([action("replan")])
+    plan = copy.deepcopy(PLAN)
+    plan["objects"].append({"name": "case", "point": [640, 520], "text": "grey case", "height_cm": [0, 4], "inside": "tray", "inside_slot": 1})
+    sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    text = agent.messages[0][1]["content"][0]["text"]
+    slots = {s["id"]: s["occupied_by"] for s in json.loads(text.split("\n", 1)[1])["containers"]["tray"]["slots"]}
+    assert slots[1] == "case" and slots[3] is None and set(slots) == {1, 2, 3, 4, 5, 6, 7}
+
+
+def test_replan_cannot_make_a_round_object_upright(tmp_path):
+    """圆形物体（瓶、罐）本来就立着，replan.task 写 "upright": true 判为无效动作。2026-12-01 20:17 实机：Agent 给直立的水瓶写了
+    "upright": true，rb 只在立起放入的格中选，两次调用都没有抓取。第二个动作不写 upright，照常执行。"""
+    plan = copy.deepcopy(PLAN)
+    plan["objects"][1] = {"name": "water_bottle", "point": [400, 600], "text": "water bottle", "height_cm": [17, 19], "round": True}
+    plan["tasks"] = [{"pick": "water_bottle", "place_in": "tray"}]
+    transport = FakeTransport([result(failed=[failure("water_bottle", "transfer_path_infeasible")]), result(completed=["water_bottle"])])
+    agent = FakeAgent([action("replan", task={"upright": True, "slot": 2}, object={"approach": "top"}),
+                       action("replan", object={"approach": "top"})])
+    runner = sail.SailRunner(plan, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True)
+    assert runner.run()["completed"] == ["water_bottle"]
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert len(dos) == 2 and "upright" not in dos[-1]["plan"]["tasks"][0], dos[-1]["plan"]["tasks"]
+    assert "圆形物体" in json.dumps(agent.messages[1], ensure_ascii=False)
+
+
+PLAN2 = {
+    "instruction": "把东西放进托盘",
+    "objects": [
+        {"name": "tray", "point": [640, 520], "model": "tray7"},
+        {"name": "block", "point": [400, 600], "text": "wooden block", "height_cm": [3, 5]},
+        {"name": "bottle", "point": [300, 600], "text": "bottle", "height_cm": [16, 20], "round": True},
+        {"name": "remote", "point": [800, 700], "text": "remote", "height_cm": [1, 2]},
+    ],
+    "tasks": [{"pick": "block", "place_in": "tray"}, {"pick": "bottle", "place_in": "tray"}, {"pick": "remote", "place_in": "tray"}],
+}
+
+
+def test_agent_message_lists_every_task_object_status(tmp_path):
+    """2026-12-01 21:12 new_4090：水瓶已失败，Agent 介入大遥控器的消息里只有当前物体。task_status 给出全部任务物体的状态。"""
+    transport = FakeTransport([result(completed=["remote"], failed=[failure("block"), failure("bottle", kind="placement_unverified")]),
+                               result(completed=["block"]), result(completed=["bottle"])])
+    agent = FakeAgent([action("change_slot", slot=2), action("change_slot", slot=3)])
+    sail.SailRunner(PLAN2, "b", agent_scope="item", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    first = json.loads(agent.messages[0][1]["content"][0]["text"].split("\n", 1)[1])
+    st = {x["name"]: x for x in first["task_status"]}
+    assert st["block"]["status"] == "current" and st["remote"]["status"] == "completed"
+    assert st["bottle"]["status"] == "failed_pending" and st["bottle"]["last_failure_type"] == "placement_unverified"
+
+
+def test_arms_go_home_at_the_end_and_holding_arm_is_skipped(tmp_path):
+    """任务结束时两臂空载回 home（rb_server 的 home 指令）；夹持力不低于 HOLDING_FORCE_N 的臂视为夹着物体，不回 home。"""
+    class Holding(FakeTransport):
+        def __call__(self, req):
+            if req["cmd"] == "state":
+                self.calls.append(copy.deepcopy(req))
+                return {"left": {"gripper": {"force_n": 2.0}}, "right": {"gripper": {"force_n": 0.0}}}
+            return super().__call__(req)
+
+    transport = Holding([result(completed=["block"])])
+    sail.SailRunner(PLAN, "b", agent_scope="item", agent=FakeAgent([]), transport=transport, out=tmp_path, execute=True).run()
+    homes = [c for c in transport.calls if c["cmd"] == "home"]
+    assert homes == [{"cmd": "home", "arms": ["right"], "execute": True}]
+
+
+def test_executor_home_error_triggers_home(tmp_path):
+    """执行器回 home 失败（do 返回 home_error）时，调度器再让两臂回 home；已放入的物体照常记为完成。"""
+    transport = FakeTransport([result(completed=["block"], home_error={"arm": "right", "error": "MotionTimeoutError: 30.0s 内未到位"})])
+    out = sail.SailRunner(PLAN, "b", agent_scope="item", agent=FakeAgent([]), transport=transport, out=tmp_path, execute=True).run()
+    assert out["completed"] == ["block"]
+    assert sum(c["cmd"] == "home" for c in transport.calls) >= 1
+
+
+# ------------------------------------------------------------------ 条件 b：整体重新规划一次（agent_scope = batch，缺省）
+def test_batch_agent_intervenes_once_and_the_new_plan_runs_once_in_single_mode(tmp_path):
+    """2026-12-01 用户定义：初次执行把物体都处理完、仍有物体没放入时，Agent 只介入一次，整体重新规划剩余物体；程序按新计划每件再抓一次
+    （single：不重试、不换臂），再失败即为任务失败，不再询问 Agent。"""
+    transport = FakeTransport([result(completed=["remote"], failed=[failure("block"), failure("bottle", kind="transfer_path_infeasible")]),
+                               result(completed=["block"], failed=[failure("bottle", kind="transfer_path_infeasible")])])
+    agent = FakeAgent([action("replan_all", tasks=[{"pick": "bottle", "place_in": "tray", "slot": 6}, {"pick": "block", "place_in": "tray", "slot": 2}],
+                              objects=[{"name": "block", "point": [500, 500], "height_cm": [3, 4]}])])
+    out = sail.SailRunner(PLAN2, "b", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert [c["recovery_mode"] for c in dos] == ["internal", sail.BATCH_RECOVERY_MODE]
+    assert [t["pick"] for t in dos[1]["plan"]["tasks"]] == ["bottle", "block"]
+    assert dos[1]["plan"]["tasks"][1]["slot"] == 2
+    blk = next(o for o in dos[1]["plan"]["objects"] if o["name"] == "block")
+    assert blk["height_cm"] == [3, 4] and blk["point"] == [640, 480]          # 0–1000 → 1280×960 原图像素
+    assert out["completed"] == ["block", "remote"] and out["failed"] == ["bottle"]
+    assert out["agent_calls"] == {"replan_all": 1} and len(agent.messages) == 1
+    msg = json.loads(agent.messages[0][1]["content"][0]["text"].split("\n", 1)[1])
+    assert msg["remaining"] == ["block", "bottle"] and set(msg["failures"]) == {"block", "bottle"}
+    assert msg["intervention"]["max"] == 1 and "direct_control" not in json.dumps(msg["action_menu"])
+
+
+def test_batch_give_up_ends_the_task_without_another_execution(tmp_path):
+    transport = FakeTransport([result(failed=[failure()])])
+    out = sail.SailRunner(PLAN, "b", agent=FakeAgent([action("give_up", reason="放不进")]), transport=transport, out=tmp_path,
+                          execute=True).run()
+    assert out["failed"] == ["block"] and sum(c["cmd"] == "do" for c in transport.calls) == 1
+
+
+def test_batch_invalid_entries_are_ignored_and_unlisted_objects_keep_their_task(tmp_path):
+    """唯一的一次介入不因个别字段无效而作废：无效条目（未知物体、已完成物体、未知字段）忽略并记录，没有列出的剩余物体按原任务再执行，
+    skip 中的物体不再尝试。"""
+    transport = FakeTransport([result(completed=["remote"], failed=[failure("block"), failure("bottle")]), result(completed=["block"])])
+    agent = FakeAgent([action("replan_all", tasks=[{"pick": "remote", "place_in": "tray"}, {"pick": "ghost"},
+                                                   {"pick": "block", "place_in": "tray", "colour": "red"}], skip=["bottle"])])
+    out = sail.SailRunner(PLAN2, "b", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert [t["pick"] for t in dos[1]["plan"]["tasks"]] == ["block"] and "colour" not in dos[1]["plan"]["tasks"][0]
+    assert out["completed"] == ["block", "remote"] and out["failed"] == ["bottle"]
+    notes = [json.loads(l) for l in open(tmp_path / next(p.name for p in tmp_path.iterdir() if p.suffix == ".jsonl"))]
+    assert any(e["event"] == "recovery_batch_notes" for e in notes)
+
+
+# ------------------------------------------------------------------ 条件 e：每件物体首次失败即由 Agent 介入一次（代替 Code 的内部重试）
+def test_e_agent_action_runs_once_and_the_failed_object_does_not_block_the_rest(tmp_path):
+    """某件第一次失败即停下交给 Agent；Agent 的动作只执行一次（AGENT_RECOVERY_MODE），再失败即该件失败，不再询问；其余物体照常继续。"""
+    plan = copy.deepcopy(PLAN)
+    plan["objects"].append({"name": "cup", "point": [500, 600], "height_cm": [8, 12]})
+    plan["tasks"].append({"pick": "cup", "place_in": "tray"})
+    transport = FakeTransport([
+        result(failed=[failure(trigger="first_typed_failure")], recovery_mode="immediate"),
+        result(failed=[failure(kind="missed_grasp", trigger="first_typed_failure")], recovery_mode="immediate"),
+        result(completed=["cup"], recovery_mode="immediate"),
+    ])
+    agent = FakeAgent([action("change_slot", slot=2)])
+    out = sail.SailRunner(plan, "e", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    dos = [c for c in transport.calls if c["cmd"] == "do"]
+    assert [c["recovery_mode"] for c in dos] == ["immediate", sail.AGENT_RECOVERY_MODE, "immediate"]
+    assert [t["pick"] for t in dos[2]["plan"]["tasks"]] == ["cup"]
+    assert out["completed"] == ["cup"] and out["failed"] == ["block"] and out["agent_calls"] == {"block": 1}
+
+
+def test_e_menu_has_no_direct_control_and_rejects_it(tmp_path):
+    transport = FakeTransport([result(failed=[failure(trigger="first_typed_failure")], recovery_mode="immediate")])
+    agent = FakeAgent([action("direct_control", goal="put block in tray")])
+    out = sail.SailRunner(PLAN, "e", agent=agent, transport=transport, out=tmp_path, execute=True).run()
+    msg = json.loads(agent.messages[0][1]["content"][0]["text"].split("\n", 1)[1])
+    assert "direct_control" not in msg["action_menu"] and "direct_control" not in msg["skill_cards"]
+    assert out["failed"] == ["block"] and not any(c["cmd"] in ("move_tcp", "move_rel", "gripper") for c in transport.calls)

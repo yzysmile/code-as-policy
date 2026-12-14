@@ -1,0 +1,50 @@
+{
+ "_note": "测试用的 VLA 登记表（rb/conftest.py 与 sail/conftest.py 的 autouse 夹具让 task_plan.vla_registry / vla_monitor_notes 与 vla.registry 读取本文件）：2026-12-04 停用 tissue 之前的生产登记表 rb/vla_tasks.json 的三项（tablet、tissue、power_bank）原样保留，验证 VLA 机制的用例不随生产登记表启用哪些技能而变。检查生产登记表内容的用例标记 real_vla_registry 或直接读取 rb/vla_tasks.json。vla_dir 相对本文件所在目录。",
+ "vla_dir": "../../vla",
+ "config": "vla_config.yml",
+ "monitor_scene": "画面：head 为头部相机，从机器人上方俯视桌面，画面左侧是左臂；left_wrist、right_wrist 为两臂腕部相机。收纳盒（storage box）是白色外框、黄绿色内格的 7 格托盘。铲子（spatula）是红色撮箕，内衬透明气泡膜。右夹爪上的橙色板件、左夹爪上的蓝色零件是夹爪自身的部件，不是铲子，也不是要搬运的物体。桌面上还有其他物体（水瓶、遥控器、眼镜盒等），按目标物体的外观辨认，不要把外观相近的其他物体当作目标物体。",
+ "tasks": {
+  "tablet": {
+   "prompt": "The tablet needs to be put away; place it into the storage box.",
+   "object": "平板电脑：VLA 用铲子把平板铲起，竖着放进 tray7 最上方的窄长条格（7 号）；铲子由 VLA 拿起并放回",
+   "monitor": "平板电脑是黑色扁平长方体，开始时平放在桌面上。正常过程（2026-12-04 用户说明：与充电宝类似）：一条臂夹起铲子，把平板铲进铲子并把铲子抬起来；另一条臂的夹爪从铲子里夹起平板，竖着放进收纳盒最上方的窄长条格，同时空铲子被放回桌面；最后两臂回位。夹爪夹起平板之后铲子是空的、被放回桌面，属于正常过程，不是取物失败。",
+   "dest_model": "tray7",
+   "slot": 7,
+   "height_above_rim_cm": [
+    3,
+    15
+   ],
+   "timeout_s": 180,
+   "retries": 0,
+   "fallback": null
+  },
+  "tissue": {
+   "prompt": "Put this pack of tissues into the storage box.",
+   "object": "纸巾包：VLA 把纸巾包放进 tray7 左侧的大格（5 号）",
+   "monitor": "纸巾包是蓝白色、印橙色花朵的软包装（约 13 × 9.5 × 5 cm）。正常过程（2026-12-04 用户说明）：不用铲子。一条臂的夹爪夹起纸巾包，交给另一条臂的夹爪，后者把纸巾包放进收纳盒的大格；最后两臂回位。交接时纸巾包短时由两只夹爪同时夹着，属于正常过程。",
+   "dest_model": "tray7",
+   "slot": 5,
+   "height_above_rim_cm": [
+    0,
+    3
+   ],
+   "timeout_s": 150,
+   "retries": 0,
+   "fallback": "code"
+  },
+  "power_bank": {
+   "prompt": "Use the spatula to put the power bank into the storage box.",
+   "object": "充电宝：VLA 用铲子把充电宝放进 tray7 右下方的 2 号格；铲子由 VLA 拿起并放回",
+   "monitor": "充电宝是银灰色扁平长方体（约 14.5 × 7.3 × 1.5 cm），表面有一个红色小标志，开始时平放在桌面上。正常过程（2026-12-04 用户说明，与当日实机录像一致）：右臂夹起铲子，把铲口贴到充电宝旁；左臂把充电宝推进铲子；右臂把铲子抬起来；左夹爪从铲子里夹起充电宝；左臂夹着充电宝把它放进收纳盒，同时右臂把空铲子放回桌面；最后两臂回位。右臂抬起铲子时充电宝应在铲子里；左夹爪夹起充电宝之后铲子是空的、被放回桌面，属于正常过程，不是取物失败。",
+   "dest_model": "tray7",
+   "slot": 2,
+   "height_above_rim_cm": [
+    0,
+    5
+   ],
+   "timeout_s": 180,
+   "retries": 0,
+   "fallback": "code"
+  }
+ }
+}

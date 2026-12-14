@@ -1,0 +1,373 @@
+{
+ "format": 1,
+ "id": "20261120_r1",
+ "title": "2026-11-20 09:55 托盘：桌面 6 件（含纸巾包）放进 tray7（实机放入 3 件，耗时 868 s）",
+ "source": {
+  "run": "20261120_070931__095556_do",
+  "seconds": 859.69,
+  "calib_note": "位置由记录中各臂基座系的坐标经离线测试的标定（CALIB）换算到左臂基座系"
+ },
+ "tray": {
+  "model": "tray7",
+  "xy": [
+   -0.4102,
+   0.2351
+  ],
+  "yaw_deg": 92.2
+ },
+ "objects": [
+  {
+   "name": "bottle",
+   "text": [
+    "plastic bottle",
+    "water bottle"
+   ],
+   "role": "task",
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ],
+   "xy": [
+    -0.4081,
+    0.0167
+   ],
+   "yaw_deg": 0.0,
+   "pose_src": "head",
+   "plan": {
+    "height_cm": [
+     17,
+     18.5
+    ],
+    "round": true,
+    "force_n": 3
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 365.06,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     5.0,
+     5.0
+    ],
+    "head_cm": [
+     7.6,
+     6.4
+    ],
+    "error": "PlanError: [left] 搬运路径（放置位 [5, 4, 1, 3] 均不通过）：0 种抬起 / 释放姿态与中间点的组合都不通过；首选：抬起位（倾角 +30°）：容器上方的释放位（TCP 高 38.7 cm）不可达（释放姿态的约束：任意朝向：悬挂方向偏离竖直不超过 5.1°（每侧余量 11.5 mm − 2 mm；悬挂长度 10.6 cm 限 5.1°，松开后转回的位移限 30.0°，插入深度 9.9 cm、宽 6.4 cm 限 5.4°））；最后：抬起位（倾角 +45°）：容器上方的释放位（TCP 高 38.7 cm）不可达（释放姿态的约束：任意朝向：悬挂方向偏离竖直不超过 5.1"
+   }
+  },
+  {
+   "name": "blue_case",
+   "text": [
+    "light blue glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ],
+   "xy": [
+    -0.4529,
+    0.5203
+   ],
+   "yaw_deg": -104.0,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     3.5,
+     4.5
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 20.86,
+    "slot_id": 2,
+    "upright": true,
+    "servo_cm": [
+     15.4,
+     6.3
+    ],
+    "head_cm": [
+     16.0,
+     5.6
+    ],
+    "est_height": 0.0225
+   }
+  },
+  {
+   "name": "grey_case",
+   "text": [
+    "grey glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ],
+   "xy": [
+    -0.492,
+    -0.1105
+   ],
+   "yaw_deg": -48.5,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     3,
+     4
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "done",
+    "seconds": 159.45,
+    "slot_id": 4,
+    "upright": true,
+    "servo_cm": [
+     15.2,
+     5.9
+    ],
+    "head_cm": [
+     11.2,
+     4.9
+    ],
+    "est_height": 0.02875
+   }
+  },
+  {
+   "name": "tv_remote",
+   "text": [
+    "tv remote control",
+    "remote control"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ],
+   "xy": [
+    -0.3669,
+    0.5546
+   ],
+   "yaw_deg": -118.7,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     1.5,
+     2.5
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 65.22,
+    "slot_id": 0,
+    "upright": true,
+    "servo_cm": [
+     19.2,
+     4.6
+    ],
+    "head_cm": [
+     20.4,
+     3.6
+    ],
+    "est_height": 0.00827
+   }
+  },
+  {
+   "name": "slim_remote",
+   "text": [
+    "black remote control",
+    "remote control"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "xy": [
+    -0.5568,
+    0.5499
+   ],
+   "yaw_deg": -112.4,
+   "pose_src": "obstacle",
+   "plan": {
+    "height_cm": [
+     1,
+     2
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "failed",
+    "seconds": 4.47,
+    "slot_id": null,
+    "upright": null,
+    "error": "PlanError: [right] 按粗定位求接近路径：{'top': '各接近姿态的预抓取位或抓取位不可达，或两指会进入相邻物体（倾角 -45°、-30°、-15°、-10°、10°、15°、30°、45°：指尖离桌面 6.7 mm，与厚 10.0 mm 的物体侧面重叠 3.3 mm，少于 5.0 mm（指尖须低于物体半高）；倾角 -5° 开合方向 157°：抓取位 UnreachablePoseError；倾角 0° 余量 4 cm：预抓取位 UnreachablePoseError: [right] IK 无可行解（21 个起点：未收敛 21 次）；目标 [-0.5213, 0.042"
+   }
+  },
+  {
+   "name": "tissue",
+   "text": [
+    "tissue pack",
+    "tissue box"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.09,
+    0.06,
+    0.16
+   ],
+   "xy": [
+    -0.3219,
+    -0.1295
+   ],
+   "yaw_deg": -127.5,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     13,
+     18
+    ],
+    "soft": true
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 196.8,
+    "slot_id": null,
+    "upright": false,
+    "servo_cm": [
+     9.7,
+     3.8
+    ],
+    "head_cm": [
+     4.8,
+     0.6
+    ],
+    "est_height": 0.15625
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "pick": "bottle",
+   "place_in": "tray"
+  },
+  {
+   "pick": "grey_case",
+   "place_in": "tray"
+  },
+  {
+   "pick": "tissue",
+   "place_in": "tray"
+  },
+  {
+   "pick": "slim_remote",
+   "place_in": "tray"
+  },
+  {
+   "pick": "blue_case",
+   "place_in": "tray"
+  },
+  {
+   "pick": "tv_remote",
+   "place_in": "tray"
+  }
+ ],
+ "actual": {
+  "completed": [
+   "blue_case",
+   "grey_case",
+   "tv_remote"
+  ],
+  "slots": {
+   "blue_case": 2,
+   "grey_case": 4,
+   "tv_remote": 0
+  },
+  "notes": [
+   "slim_remote：按粗定位求接近路径失败（右臂抓取位不可达 / 指尖与侧面重叠不足），未抓取",
+   "blue_case 立起放进格 2（最大的格，纸巾包唯一放得进的格）",
+   "bottle：格 5 / 4 / 1 / 3 依次重试均不可达，规划耗时 365 s",
+   "grey_case：格 0 的 15 种组合不通过后改放格 4，耗时 159 s",
+   "tissue：头部粗略占地 4.8 × 0.6 cm（实际约 9 × 6 cm 立放），闭环估计 9.7 × 3.8 cm；夹取失败，耗时 197 s",
+   "tv_remote：搬运关节变化合计 402°"
+  ],
+  "seconds": 867.6
+ },
+ "expect": {
+  "completed": [
+   "bottle",
+   "blue_case",
+   "grey_case",
+   "tv_remote",
+   "slim_remote",
+   "tissue"
+  ],
+  "slots": {
+   "tissue": [
+    5
+   ],
+   "bottle": [
+    6
+   ]
+  },
+  "max_seconds": 300
+ },
+ "known_defects": [
+  {
+   "check": "completed",
+   "object": "bottle",
+   "reason": "待核实（各次运行的失败原因不同）：回放中圆形物体的直径取头部粗略占地 8.0 cm（实机 6.4 cm，合成头部掩码偏大），没有放得进的空格；或当前位置 → 抓取位的关节插补路径偏离直线过大、抓取段不通过；实机为格 5 / 4 / 1 / 3 依次不可达，规划 365 s"
+  },
+  {
+   "check": "completed",
+   "object": "blue_case",
+   "reason": "回放与实机不同：实机立起放进格 2；回放中抓取位的手指进入相邻的 tv_remote（两件相距约 9 cm，位置取各自的闭环估计）"
+  },
+  {
+   "check": "completed",
+   "object": "grey_case",
+   "reason": "实机同类：释放位 → 下放位与相邻物体干涉，规划预算耗尽（实机格 0 的 15 种组合不通过后改放格 4，耗时 159 s）"
+  },
+  {
+   "check": "completed",
+   "object": "tv_remote",
+   "reason": "回放与实机不同：实机放进格 0（搬运关节变化合计 402°）；回放中抬起位（TCP 高 39.5 cm）不可达"
+  },
+  {
+   "check": "completed",
+   "object": "slim_remote",
+   "reason": "实机同类（实机在执行时失败）：右臂按粗定位求不出预抓取位——倾斜姿态的指尖与薄物体侧面重叠不足，竖直姿态的抓取位不可达。2026-11-20 起只规划阶段的预检（poses.grasp_plannable）即判为不可达，列入 skipped，不再执行"
+  },
+  {
+   "check": "slot",
+   "object": "tissue",
+   "reason": "实机同类：纸巾包的闭环估计为 9.7 × 3.8 cm（实际约 9 × 6 cm），选了格 0；应放进格 2"
+  },
+  {
+   "check": "total_time",
+   "reason": "多件物体各自耗尽规划预算后失败并重试，整轮超过 300 s（实机 868 s）"
+  },
+  {
+   "check": "collision",
+   "reason": "松开时手指与纸巾包接触约 5 mm（纸巾包是软物体，合成世界按刚体处理）"
+  }
+ ]
+}

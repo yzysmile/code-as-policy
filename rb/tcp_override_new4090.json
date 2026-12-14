@@ -1,0 +1,3 @@
+{
+ "_note": "new_4090（主机名 ubun）使用旧格式标定 calibration.json 时的 TCP 覆盖：不覆盖，TCP 由标定文件的 tcp_cam 经 handeye_urdf 换算（与 mhy 在该机器上的部署一致）。rb 的 tcp_override.json 是 rb 名义运动学下的直尺修正，不能用于这台机器。"
+}

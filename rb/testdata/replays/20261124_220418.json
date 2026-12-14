@@ -1,0 +1,335 @@
+{
+ "format": 1,
+ "id": "20261124_220418",
+ "title": "2026-11-24 22:04 托盘：桌面 6 件放进 tray7（实机 4 件放入，细长遥控器、水瓶未放入，241 s）",
+ "source": {
+  "run": "20261124_205521__220418_do",
+  "seconds": 232.53,
+  "calib_note": "位置由记录中各臂基座系的坐标经离线测试的标定（CALIB）换算到左臂基座系"
+ },
+ "tray": {
+  "model": "tray7",
+  "xy": [
+   -0.3937,
+   0.203
+  ],
+  "yaw_deg": 99.0
+ },
+ "objects": [
+  {
+   "name": "tissue",
+   "text": [
+    "tissue pack",
+    "blue tissue package"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.13,
+    0.05,
+    0.095
+   ],
+   "xy": [
+    -0.3166,
+    -0.2043
+   ],
+   "yaw_deg": -27.1,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     8.5,
+     11
+    ],
+    "soft": true,
+    "force_n": 2
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "done",
+    "seconds": 22.27,
+    "slot_id": 2,
+    "upright": false,
+    "servo_cm": [
+     11.3,
+     4.7
+    ],
+    "head_cm": [
+     13.6,
+     3.0
+    ],
+    "est_height": 0.12
+   }
+  },
+  {
+   "name": "bottle",
+   "text": [
+    "water bottle",
+    "plastic bottle"
+   ],
+   "role": "task",
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ],
+   "xy": [
+    -0.4767,
+    -0.1251
+   ],
+   "yaw_deg": 0.0,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     17,
+     18.5
+    ],
+    "round": true,
+    "force_n": 3
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 12.12,
+    "slot_id": null,
+    "upright": false,
+    "servo_cm": [
+     6.5,
+     5.7
+    ],
+    "head_cm": [
+     7.4,
+     6.4
+    ],
+    "est_height": 0.1775
+   }
+  },
+  {
+   "name": "slim_remote",
+   "text": [
+    "black remote control",
+    "black bar"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "xy": [
+    -0.341,
+    -0.01
+   ],
+   "yaw_deg": 0.0,
+   "pose_src": "truth",
+   "plan": {
+    "height_cm": [
+     1,
+     2.5
+    ]
+   },
+   "recorded": {
+    "arm": "left",
+    "status": "failed",
+    "seconds": 7.94,
+    "slot_id": null,
+    "upright": null,
+    "servo_cm": [
+     14.7,
+     3.7
+    ],
+    "head_cm": [
+     13.5,
+     3.1
+    ],
+    "error": "PlanError: [left] 搬运失败，物体已放回原处并松开：PathError: [left] 避开立柱的绕行路径第 1/2 段：关节插补路径上夹爪（两指间距 3.2 cm）经过 tray（腕部相机）；TCP 偏离直线 1.3 cm（距桌面 15 cm 以下 1.3 cm）、低于两端 0.0 cm（直线长 21.5 cm，关节最大变化 40°）；未下发"
+   }
+  },
+  {
+   "name": "tv_remote",
+   "text": [
+    "remote control",
+    "black tv remote"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ],
+   "xy": [
+    -0.568,
+    0.4545
+   ],
+   "yaw_deg": -38.1,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     1.5,
+     3
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 26.92,
+    "slot_id": 4,
+    "upright": true,
+    "servo_cm": [
+     20.0,
+     4.9
+    ],
+    "head_cm": [
+     19.5,
+     4.7
+    ],
+    "est_height": 0.00875
+   }
+  },
+  {
+   "name": "grey_case",
+   "text": [
+    "grey glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ],
+   "xy": [
+    -0.4436,
+    0.5604
+   ],
+   "yaw_deg": -99.0,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     3,
+     4
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 25.89,
+    "slot_id": 3,
+    "upright": true,
+    "servo_cm": [
+     15.9,
+     6.0
+    ],
+    "head_cm": [
+     15.9,
+     5.4
+    ],
+    "est_height": 0.035
+   }
+  },
+  {
+   "name": "blue_case",
+   "text": [
+    "light blue glasses case",
+    "glasses case"
+   ],
+   "role": "task",
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ],
+   "xy": [
+    -0.3284,
+    0.5022
+   ],
+   "yaw_deg": -136.1,
+   "pose_src": "servo",
+   "plan": {
+    "height_cm": [
+     3.5,
+     4.5
+    ]
+   },
+   "recorded": {
+    "arm": "right",
+    "status": "done",
+    "seconds": 33.55,
+    "slot_id": 0,
+    "upright": true,
+    "servo_cm": [
+     15.9,
+     6.5
+    ],
+    "head_cm": [
+     16.2,
+     5.7
+    ],
+    "est_height": 0.04
+   }
+  }
+ ],
+ "tasks": [
+  {
+   "pick": "tissue",
+   "place_in": "tray",
+   "slot": 5
+  },
+  {
+   "pick": "bottle",
+   "place_in": "tray",
+   "slot": 6
+  },
+  {
+   "pick": "slim_remote",
+   "place_in": "tray",
+   "slot": 7
+  },
+  {
+   "pick": "tv_remote",
+   "place_in": "tray"
+  },
+  {
+   "pick": "grey_case",
+   "place_in": "tray"
+  },
+  {
+   "pick": "blue_case",
+   "place_in": "tray"
+  }
+ ],
+ "actual": {
+  "completed": [
+   "tissue",
+   "grey_case",
+   "blue_case",
+   "tv_remote"
+  ]
+ },
+ "expect": {
+  "completed": [
+   "tissue",
+   "bottle",
+   "slim_remote",
+   "tv_remote",
+   "grey_case",
+   "blue_case"
+  ]
+ },
+ "known_defects": [
+  {
+   "check": "carry_dq",
+   "object": "grey_case",
+   "reason": "合成世界的放入顺序下，右臂把灰色眼镜盒立起放进远处的格 0（格 4 的释放位 j6 贴限位；近处的格 1 留给浅蓝眼镜盒，见 FAR_FIRST），需要大幅转腕，搬运各段关节变化合计约 375~480°，超过检查上限 300°；规划时为排在后面的组合（CARRY_DQ_MAX），各段的到位时间按 path_metrics 的 timed 检查"
+  },
+  {
+   "check": "carry_dq",
+   "object": "blue_case",
+   "reason": "与 grey_case 的同一项相同：右臂把浅蓝眼镜盒立起放进格 1 需要大幅转腕，夹持期间关节目标累计变化约 333°，超过检查上限 300°（2026-12-01 起改选放置位时不选会挡住其余尚未放入物体释放的格，灰色眼镜盒不再改占格 1，两件分别放进格 0 / 1，浅蓝眼镜盒放入；此前它在格 0 上方的释放姿态全部被格 1 里的灰色眼镜盒挡住，未放入）"
+  }
+ ]
+}

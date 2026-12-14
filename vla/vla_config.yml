@@ -1,0 +1,114 @@
+# llm_grasp 调用 VLA 的配置（rb_server 内的执行器 rb/vla_exec.py 与 vla/start_model.sh 使用；camera_* 与 *_can_channel 等硬件项不再使用：
+# 机械臂与相机经 robot_utils，按 robot_utils 的配置）。
+# 由上游 ~/ww_ws/roban_8dof_double_arms/async/async_inference_config.yml（2026-11-26）复制，改动：port、xla_mem_fraction、
+# debug_observation_dir、prompt、dry_run、start_prompt，并在末尾增加 llm_grasp_* 项。上游的解析器只支持扁平的“键: 值”与行内列表。
+# Pi0.5 双臂 Nero 异步推理配置。
+# 状态/动作布局必须与训练一致：
+# [左臂 7 关节, 左夹爪, 右臂 7 关节, 右夹爪]，共 16 维。
+
+openpi_root: /home/ubuntu/ww_ws/openpi_action_prefix
+robot_collect_root: /home/ubuntu/yp_ws/src/robot-collect
+# 2026-12-03 用户给出：换用 1201 模型（step 24999，checkpoint 在 VLA 负责人 yzy 的目录下）；此前为 1125 模型 /home/ubuntu/ww_ws/12000
+model_config_name: roban_nero_double_arms_1201_desktop
+checkpoint_dir: /home/ubuntu/yzy_ws/llm_grasp/vla/checkpoints/roban_nero_double_arms_1201_desktop/24999
+
+xla_mem_fraction: 0.35  # 与 SAM3 分割服务等共用一张 GPU（上游 0.80 预分配约 38 GB）
+use_repack_transforms: false
+  
+host: localhost
+# 2026-12-03 用户决定：直接连接 yzy 用同一 checkpoint 启动的模型服务（new_4090:~/yzy_ws/llm_grasp/vla/vla_config.yml，端口 8767），
+# 不另行加载一份模型；该服务未运行时 vla/start_model.sh 会在 8767 端口按本配置启动一份（xla_mem_fraction 见上）
+port: 8767
+
+left_nero_can_channel: can_left
+right_nero_can_channel: can_right
+# 安全保护：主臂或其他控制器只要在 CAN 上发送关节指令，就拒绝/停止从臂控制。
+leader_arm_guard_enabled: true
+leader_arm_detect_window_sec: 0.6
+# 屏蔽本进程动作下发后很短时间内的 SocketCAN 回环帧，避免把自己误判为主臂。
+leader_arm_own_send_grace_sec: 0.015
+# true：左右固定线程并行发送；false：恢复左关节→右关节→左夹爪→右夹爪的串行发送。
+parallel_action_threads_enabled: true
+nero_motion_api: move_js
+nero_enable_timeout: 5.0
+nero_speed_percent: 100
+
+gripper_enabled: true
+gripper_min_width: 0.0
+gripper_max_width: 0.10
+gripper_force: 3.0
+gripper_command_threshold: 0.001
+
+auto_home_on_start: false
+# 2026-12-04 用户要求：VLA 的初始关节位置改为与普通任务相同的 home（robot_utils 配置 nero_dual_4090_1/2.yaml 的 home_joints 前 7 维，
+# 两臂相同、两台机器相同），VLA 开始前不再移到训练起始姿态。夹爪宽度仍为训练起始的张开宽度（普通 home 的夹爪为归一化 0.1，接近合拢）。
+# 此前（2026-11-26 用户决定）为训练起始姿态收到限位内 0.005 rad 的值：
+#   left:  [0.00406446, -1.74441736, 0.00595382, 2.1418, -0.01545630, -0.01655711, 0.96044396]
+#   right: [0.01472468, -1.7403, 0.01837665, 2.1418, -0.01583188, 0.01422128, 1.06640141]
+# 与普通 home 相差最大处：j2 约 1.0 rad、j4 约 0.34 rad、j7 约 0.3 rad；模型训练数据从训练起始姿态开始。
+left_home_joint_positions: [0.004241, -0.732009, -0.001588, 1.801913, -0.02878, 0.001885, 1.258016]
+left_home_gripper_width: 0.09488187
+right_home_joint_positions: [0.004241, -0.732009, -0.001588, 1.801913, -0.02878, 0.001885, 1.258016]
+right_home_gripper_width: 0.09945158
+reset_open_gripper_width: null
+home_duration_sec: 3.0
+home_state_wait_timeout_sec: 5.0
+home_state_wait_interval_sec: 0.05
+
+
+# 物理视角来自 robot-collect 的 nero_dual_4090.yaml：
+# top=2026080504、left_wrist=2026082401、right_wrist=2026082402。
+camera_enabled: true
+# 与 robot-collect/configs/nero_dual_4090.yaml 一致：厂商 SDK、MJPG、每路后台最新帧。
+camera_backend: norixvision
+camera_pixel_format: mjpg
+camera_frame_timeout_sec: 1.0
+nori_library_path: null
+top_camera_serial: "2026080504"
+left_wrist_camera_serial: "2026082401"
+right_wrist_camera_serial: "2026082402"
+camera_fps: 30
+camera_width: 1280
+camera_height: 960
+
+# 仅供 camera_backend: opencv 回退使用。
+top_camera_device: /dev/v4l/by-id/usb-RYS_USB_CAMERA4_2026080504-video-index0
+left_wrist_camera_device: /dev/v4l/by-id/usb-RYS_USB_CAMERA15_2026082401-video-index0
+right_wrist_camera_device: /dev/v4l/by-id/usb-RYS_USB_CAMERA16_2026082402-video-index0
+
+debug_save_first_observation: False
+debug_observation_dir: /home/ubuntu/yp_ws/src/llm_grasp/logs/vla_debug
+
+prompt: "Put this pack of tissues into the storage box."  # 实际由 rb/vla_tasks.json 的 prompt 经 --prompt 传入
+default_prompt: "Put this pack of tissues into the storage box."  # 模型服务 warmup 用
+
+# 训练数据按 30Hz 采集；当前部署按 20Hz 执行 action chunk。
+fps: 20.0
+
+#后台循环检查该不该触发下一次推理的频率，单位 Hz。数值越高，越快发现需要刷新下一段动作。
+inference_check_hz: 30.0
+
+# 训练 action_horizon=24；剩余 12 步时异步请求下一段。
+trigger_remaining_steps: 12
+action_prefix_steps: 3
+
+num_chunks: null
+
+# 安全默认值：连接并读取硬件，但不发送模型动作。
+dry_run: false  # 不使用：由 rb_server 的 do 参数 vla_dry_run 决定
+max_action_delta: null
+start_prompt: false
+
+# ---------------- llm_grasp 增加的配置（上游不读取） ----------------
+# VLA 的 home 位就是上面的 left/right_home_joint_positions 与 *_home_gripper_width：rb/vla.py 在调用前把两臂移到这里，
+# rb/vla_exec.py 开始前核对（各关节相差不超过 llm_grasp_home_tol rad，否则不下发动作）。
+llm_grasp_timeout_s: 180.0
+llm_grasp_home_tol: 0.05
+# 结束判定（vla/done_detect.py 的 DoneParams；键名 llm_grasp_done_<字段>）。阈值依据训练数据的离线回放（vla/replay_done.py，见 README）
+llm_grasp_done_hold_s: 4.0
+# 指令不变（两臂静止）至多等 60 s 才结束为 stalled（2026-12-04 用户确定，此前为 DoneParams 缺省的 20 s）：11:09 实机铲子抬起后两臂静止约 17 s，
+# 用户判断不应停止；12-03 以来这一步的停顿 4~10 s 后都恢复了运动
+llm_grasp_done_stall_s: 60.0
+llm_grasp_done_rest_tol: 0.4
+# 静止位姿：11-18 ~ 11-25 训练数据中结尾两个夹爪张开的 episode，其最后一条动作指令的中位数（16 维，夹爪两项不用）
+llm_grasp_done_rest: [0.03, -0.43, -0.01, 1.76, -0.05, 0.0, 1.09, 0.1, 0.03, -0.42, 0.05, 1.74, -0.02, -0.03, 1.09, 0.1]

@@ -1,0 +1,152 @@
+{
+ "id": "20261119_r3",
+ "title": "2026-11-19 22:11 托盘第三轮：桌面 5 件放进 tray7（实机放入 4 件，电视遥控器的抓取段被旁边的纸巾包挡住）",
+ "objects": {
+  "bottle": {
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ]
+  },
+  "blue_case": {
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ],
+   "servo_now_cm": [
+    17.2,
+    7.1
+   ]
+  },
+  "grey_case": {
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ]
+  },
+  "tv_remote": {
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ],
+   "servo_now_cm": [
+    19.3,
+    4.5
+   ]
+  },
+  "slim_remote": {
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ]
+  },
+  "tissue": {
+   "shape": "box",
+   "size": [
+    0.16,
+    0.06,
+    0.09
+   ],
+   "role": "obstacle"
+  }
+ },
+ "actual": {
+  "completed": [
+   "slim_remote",
+   "grey_case",
+   "blue_case",
+   "bottle"
+  ],
+  "slots": {
+   "slim_remote": 6,
+   "grey_case": 2,
+   "blue_case": 3,
+   "bottle": 5
+  },
+  "notes": [
+   "tv_remote 闭环估计长边 24.5 cm（实测 20.0 cm，+22%）；格 4 / 0 / 1 依次重试，均因“当前位置 → 抓取位经过 tissue”失败，耗时 69 s",
+   "blue_case 闭环估计 11.8 × 5.0 cm（实测 16.0 × 6.9 cm，−26%）",
+   "slim_remote 松开时偏离竖直 30°"
+  ],
+  "seconds": 202.4
+ },
+ "expect": {
+  "completed": [
+   "bottle",
+   "blue_case",
+   "grey_case",
+   "tv_remote",
+   "slim_remote"
+  ],
+  "slots": {
+   "bottle": [
+    6
+   ]
+  }
+ },
+ "known_defects": [
+  {
+   "check": "completed",
+   "object": "tv_remote",
+   "reason": "实机同类：当前位置 → 抓取位的关节插补路径经过旁边的纸巾包（夹爪本体），不改试其他放置位"
+  },
+  {
+   "check": "take_time",
+   "object": "grey_case",
+   "reason": "失败的一次 take 超过 90 s：40 s 规划预算用完后另试降低的释放位 / 倾斜进入，这一阶段不受预算约束"
+  },
+  {
+   "check": "release_tilt",
+   "object": "slim_remote",
+   "reason": "实机同类：薄物体整体在沿口以上约 3 cm、倾斜约 30° 松开（实机 30° / 41°，2026-11-19 第一轮因此滑进相邻的格）"
+  },
+  {
+   "check": "registered_top",
+   "object": "slim_remote",
+   "reason": "平放落在格底的薄物体按立起的高度登记（约 16 cm，高出真实顶端约 14 cm），相邻格的释放位因此被判为不可达"
+  },
+  {
+   "check": "collision",
+   "reason": "透明水瓶按偏小的闭环估计（直径 ×0.72 ~ 0.86、高度 ×0.80 ~ 0.88）下探时，夹爪本体 / 手指与瓶身接触数毫米（实机上未观察到异常；合成世界为刚体）；眼镜盒按偏短的闭环估计（长边 −9% / −26%）立起时底端擦到桌面、松开时手指与物体接触约 2 mm"
+  },
+  {
+   "check": "carry_dq",
+   "object": "grey_case",
+   "reason": "（各次运行结果不同：灰色眼镜盒有时在规划预算内找到通过的组合并放进格 3）搬运的关节目标累计变化约 320°，超过 300°"
+  },
+  {
+   "check": "settled_in_slot",
+   "object": "grey_case",
+   "reason": "（同上）按偏短的闭环估计（长边 14.6 cm，实测 16.1 cm）立起放进格 3（7.8 × 8.2 cm），落定后角点超出该格的开口"
+  },
+  {
+   "check": "slot_unique",
+   "reason": "（各次运行结果不同）电视遥控器有时被放进已放有细长遥控器的格 2：平放在格底的物体没有使该格标记为已占用，或选格时未排除"
+  },
+  {
+   "check": "registered_top",
+   "object": "tv_remote",
+   "reason": "（同上）立在格 2 里的电视遥控器（真实顶端约 21.7 cm）是最后一件，放入后没有再登记；之后没有搬运，不产生碰撞"
+  },
+  {
+   "check": "slot",
+   "object": "bottle",
+   "reason": "2026-11-20 起回放中水瓶能放入后出现，与 20261119_r1 的同名条目相同：圆格 5 的释放位不可达，水瓶改放格 2（实机放进格 5）"
+  },
+  {
+   "check": "collision",
+   "object": null,
+   "reason": "（补充）水瓶放进格 2 之后，回 home 途中手指与瓶身接触约 6 mm：登记的直径取闭环估计与头部占地短边中较大者，仍小于合成世界中的真实直径；与下探时的同类接触同源"
+  }
+ ]
+}

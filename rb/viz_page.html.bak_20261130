@@ -1,0 +1,1372 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>抓放任务回放</title>
+<script>
+(function () {
+  var t = null;
+  try { t = localStorage.getItem("viz.theme"); } catch (e) {}
+  if (t !== "dark" && t !== "light") t = (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+  document.documentElement.dataset.theme = t;
+})();
+</script>
+<style>
+  /* 颜色约定：--st-* 为环节（任务时间线、物体时间线、三维轨迹共用）；--pc-* 为感知量（当前估计、头部粗定位、腕部相机）。
+     脚本中用 rgba() 换算透明度，颜色值须为 6 位十六进制。 */
+  :root {
+    --plane:#eef1f5; --surface:#ffffff; --inset:#f4f6f9; --ink:#18212d; --ink2:#4b5665; --mute:#8591a1; --line:#dde3ea; --line2:#c5ced9;
+    --grid:#e8ecf1; --sel:#e9f1fc; --accent:#2a78d6; --ok:#0ca30c; --okink:#087a08; --bad:#d03b3b; --warn:#b97a00;
+    --st-plan:#6250d6; --st-observe:#008300; --st-approach:#2a78d6; --st-descend:#eb6834; --st-close:#1baf7a; --st-carry:#eda100;
+    --st-open:#e87ba4; --st-other:#a9b3c0; --st-fail:#d03b3b; --st-gap:#c3ccd7;
+    --pc-est:#0f9d3d; --pc-coarse:#e0701c; --pc-cam:#6250d6;
+  }
+  :root[data-theme="dark"] {
+    --plane:#0e1116; --surface:#171b21; --inset:#1e242c; --ink:#e9edf2; --ink2:#b3bcc8; --mute:#7d8896; --line:#2a323c; --line2:#3b4552;
+    --grid:#232a33; --sel:#1d2c40; --accent:#3987e5; --ok:#0ca30c; --okink:#3cc63c; --bad:#e66767; --warn:#e0a52a;
+    --st-plan:#9085e9; --st-observe:#008300; --st-approach:#3987e5; --st-descend:#d95926; --st-close:#199e70; --st-carry:#c98500;
+    --st-open:#d55181; --st-other:#5b6675; --st-fail:#e66767; --st-gap:#3a4450;
+    --pc-est:#3cc63c; --pc-coarse:#f08a3c; --pc-cam:#9085e9;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--plane); color:var(--ink); -webkit-font-smoothing:antialiased;
+         font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif; }
+  button, select, input { font:inherit; color:inherit; }
+  h2 { font-size:16px; font-weight:650; margin:0; }
+  h3 { font-size:13px; font-weight:650; margin:0 0 8px; }
+  .mute { color:var(--mute); }
+  .num, table { font-variant-numeric:tabular-nums; }
+  .btn { border:1px solid var(--line2); background:var(--surface); border-radius:6px; padding:3px 10px; cursor:pointer; white-space:nowrap; }
+  .btn:hover:not(:disabled) { border-color:var(--accent); }
+  .btn:disabled { color:var(--mute); cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  select { border:1px solid var(--line2); background:var(--surface); border-radius:6px; padding:3px 6px; max-width:100%; }
+
+  /* 顶栏与指令栏 */
+  .top { position:sticky; top:0; z-index:20; display:flex; align-items:center; gap:14px; height:46px; padding:0 16px;
+         background:var(--surface); border-bottom:1px solid var(--line); }
+  .brand { font-size:15px; font-weight:650; white-space:nowrap; }
+  .top select { min-width:260px; max-width:46vw; }
+  .top label { white-space:nowrap; display:flex; align-items:center; gap:5px; }
+  .top .status { color:var(--ink2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  .top .sp { flex:1; }
+  .top a { color:var(--accent); text-decoration:none; white-space:nowrap; }
+  .top a:hover { text-decoration:underline; }
+  .cmd { display:flex; align-items:center; gap:10px; padding:8px 16px; background:var(--inset); border-bottom:1px solid var(--line); }
+  .cmd label { font-weight:600; white-space:nowrap; }
+  .cmd input { flex:1; max-width:720px; height:30px; padding:0 10px; border:1px solid var(--line2); border-radius:6px; background:var(--surface); }
+  .cmd input:disabled { background:transparent; border-style:dashed; }
+  .cmd .note { color:var(--mute); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+  main { padding:14px 16px 64px; display:flex; flex-direction:column; gap:14px; }
+  .panel { background:var(--surface); border:1px solid var(--line); border-radius:10px; min-width:0; }
+  .hd { display:flex; align-items:center; flex-wrap:wrap; gap:6px 18px; padding:12px 16px 2px; }
+  .instr { padding:2px 16px 0; color:var(--ink2); }
+  .instr b { color:var(--ink); font-weight:600; }
+
+  /* 任务指标 */
+  .kpis { display:flex; flex-wrap:wrap; gap:4px 22px; align-items:baseline; }
+  .kpi { display:flex; align-items:baseline; gap:5px; color:var(--ink2); white-space:nowrap; }
+  .kpi b { font-size:19px; font-weight:650; color:var(--ink); font-variant-numeric:tabular-nums; }
+  .kpi.bad b { color:var(--bad); }
+
+  /* 任务时间线 */
+  .gantt { display:grid; grid-template-columns:44px minmax(0,1fr); padding:8px 16px 0; }
+  .g-lab { height:44px; display:flex; align-items:flex-end; padding-bottom:6px; color:var(--ink2); font-size:12px; }
+  .g-lab.slim, .g-lane.slim { height:24px; }
+  .g-lab.slim { align-items:center; padding:0; }
+  .g-plot { position:relative; min-width:0; }
+  .g-lane { position:relative; height:44px; border-bottom:1px solid var(--line); }
+  .g-tick { position:absolute; top:0; bottom:20px; width:1px; background:var(--grid); }
+  .g-axis { position:relative; height:20px; }
+  .g-axis span { position:absolute; top:3px; transform:translateX(-50%); font-size:11px; color:var(--mute); white-space:nowrap; }
+  .blk { position:absolute; bottom:5px; height:20px; padding:0; border:0; background:none; cursor:pointer; display:flex; gap:1px; min-width:2px; }
+  .blk .sg { height:100%; min-width:0; }
+  .blk .sg:first-of-type { border-radius:3px 0 0 3px; }
+  .blk .sg:last-of-type { border-radius:0 3px 3px 0; }
+  .blk .sg:only-of-type { border-radius:3px; }
+  .blk .nm { position:absolute; left:0; bottom:22px; max-width:100%; font-size:11px; line-height:14px; white-space:nowrap; overflow:hidden;
+             text-overflow:ellipsis; color:var(--ink2); pointer-events:none; }
+  .blk.failed .nm { color:var(--bad); }
+  .blk.failed { box-shadow:0 2px 0 var(--bad); }
+  .blk.sel { outline:2px solid var(--ink); outline-offset:2px; border-radius:3px; }
+  .blk.sel .nm { color:var(--ink); font-weight:600; }
+  .blk.plain { cursor:default; }
+  .g-lane.slim .blk { height:10px; bottom:7px; }
+  .hatch { background-image:repeating-linear-gradient(135deg, transparent 0 3px, var(--surface) 3px 5px); }
+  .g-cur { position:absolute; top:0; bottom:20px; width:2px; margin-left:-1px; background:var(--ink); pointer-events:none; display:none; }
+  .legend { display:flex; flex-wrap:wrap; gap:2px 14px; padding:6px 16px 0 60px; color:var(--ink2); font-size:12px; }
+  .legend i, .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+
+  /* 任务总览下半：各环节合计 / 头部场景 / 明细表 */
+  .task-grid { display:grid; grid-template-columns:270px 380px minmax(0,1fr); gap:0; margin-top:10px; border-top:1px solid var(--line); }
+  .task-grid > div { padding:12px 16px 14px; min-width:0; }
+  .task-grid > div + div { border-left:1px solid var(--line); }
+  .tot { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; align-items:center; gap:5px 8px; }
+  .tot .bar { height:10px; border-radius:0 4px 4px 0; min-width:1px; }
+  .tot .v { text-align:right; font-variant-numeric:tabular-nums; }
+  .tot .p { text-align:right; color:var(--mute); font-variant-numeric:tabular-nums; }
+  #headCv { width:100%; aspect-ratio:4/3; display:block; border-radius:8px; background:#0b0f14; cursor:pointer; }
+  .tabs { display:flex; gap:2px; border-bottom:1px solid var(--line); margin:-4px 0 8px; }
+  .tabs button { border:0; background:none; padding:6px 12px; cursor:pointer; color:var(--ink2); border-bottom:2px solid transparent; margin-bottom:-1px; }
+  .tabs button.on { color:var(--ink); border-bottom-color:var(--ink); font-weight:600; }
+  .scroll { overflow:auto; max-height:372px; }
+  table.tb { border-collapse:collapse; width:100%; font-size:12px; }
+  .tb th { position:sticky; top:0; z-index:1; background:var(--surface); font-weight:500; color:var(--mute); text-align:left; padding:4px 8px;
+           border-bottom:1px solid var(--line2); white-space:nowrap; }
+  .tb td { padding:4px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  .tb .r { text-align:right; }
+  .tb td.wrap { white-space:normal; min-width:180px; max-width:420px; }
+  .tb td.note { width:99%; max-width:0; min-width:90px; overflow:hidden; text-overflow:ellipsis; }
+  .tb.dense th, .tb.dense td { padding-left:6px; padding-right:6px; }
+  .tb tr.click { cursor:pointer; }
+  .tb tr.click:hover td { background:var(--inset); }
+  .tb tr.sel td { background:var(--sel); }
+  .s-ok { color:var(--okink); } .s-bad { color:var(--bad); } .s-run { color:var(--warn); } .s-skip { color:var(--mute); }
+  pre { margin:0; padding:10px; background:var(--inset); border-radius:6px; overflow:auto; max-height:330px; font-size:12px; }
+
+  /* 回放 */
+  .obj-hd { display:flex; align-items:center; flex-wrap:wrap; gap:6px 14px; padding:12px 16px 0; }
+  .obj-hd .nav { display:flex; align-items:center; gap:6px; }
+  .obj-hd .nav .btn { padding:1px 9px; font-size:15px; line-height:22px; }
+  .chips { display:flex; flex-wrap:wrap; gap:4px 14px; color:var(--ink2); }
+  .obj-msg { padding:4px 16px 0; }
+  .obj-msg .err { color:var(--bad); }
+  .hints { margin:2px 0 0; padding:0 16px 0 32px; color:var(--ink2); }
+  .views { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) 300px; gap:14px; padding:8px 16px 12px; }
+  .view { display:flex; flex-direction:column; min-width:0; }
+  .vbar { display:flex; align-items:center; flex-wrap:wrap; gap:2px 12px; min-height:30px; color:var(--ink2); font-size:12px; }
+  .vbar b { color:var(--ink); font-weight:600; }
+  .vbar label { display:flex; align-items:center; gap:4px; white-space:nowrap; cursor:pointer; }
+  .vbar .ln { display:inline-block; width:12px; height:3px; border-radius:1px; }
+  .vbar .sp { flex:1; }
+  .seg { display:inline-flex; border:1px solid var(--line2); border-radius:6px; overflow:hidden; }
+  .seg button { border:0; background:var(--surface); padding:2px 9px; cursor:pointer; border-left:1px solid var(--line2); }
+  .seg button:first-child { border-left:0; }
+  .seg button.on { background:var(--ink); color:var(--surface); }
+  #wristCv { width:100%; aspect-ratio:4/3; display:block; border-radius:8px; background:#0b0f14; }
+  .three { position:relative; flex:1; min-height:240px; }
+  #threeCv { position:absolute; inset:0; width:100%; height:100%; border-radius:8px; background:var(--inset); border:1px solid var(--line); cursor:grab; touch-action:none; }
+  #threeCv:active { cursor:grabbing; }
+  .three .tip3 { position:absolute; right:10px; bottom:6px; font-size:11px; color:var(--mute); pointer-events:none; }
+  .three .leg3 { position:absolute; right:10px; top:8px; display:flex; flex-direction:column; gap:1px; font-size:11px; color:var(--ink2); pointer-events:none; }
+  .three .leg3 .ln { display:inline-block; width:14px; height:3px; border-radius:1px; margin-right:6px; vertical-align:middle; }
+  .three .leg3 .ln.dash { height:0; border-top:2px dashed currentColor; }
+  .ro-wrap { position:relative; flex:1; min-height:240px; }
+  .ro { position:absolute; inset:0; overflow:auto; }
+  .ro table { border-collapse:collapse; width:100%; font-size:12px; }
+  .ro td { padding:2px 0; vertical-align:top; }
+  .ro td:first-child { color:var(--mute); padding-right:10px; white-space:nowrap; }
+  .ro tr.grp td { padding-top:9px; color:var(--ink); font-weight:600; border-bottom:1px solid var(--line); }
+  .transport { position:sticky; top:46px; z-index:10; background:var(--surface); border-top:1px solid var(--line); border-bottom:1px solid var(--line); padding:6px 16px 0; }
+  .tbar { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; padding-bottom:4px; }
+  .tbar .time { font-variant-numeric:tabular-nums; color:var(--ink2); }
+  .tbar .time b { color:var(--ink); font-weight:600; }
+  #playBtn { min-width:58px; font-weight:600; }
+  #tlCv { width:100%; height:130px; display:block; cursor:ew-resize; touch-action:none; }
+  .tracks { padding:0 16px 6px; }
+  .tracks canvas { width:100%; display:block; cursor:ew-resize; border-top:1px solid var(--line); touch-action:none; }
+  .lower { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:0; border-top:1px solid var(--line); }
+  .lower > div { padding:12px 16px 14px; min-width:0; }
+  .lower > div + div { border-left:1px solid var(--line); }
+  .init { display:grid; grid-template-columns:minmax(0,440px) minmax(0,1fr); gap:14px; padding:12px 16px 14px; border-top:1px solid var(--line); }
+  #initCv { width:100%; aspect-ratio:4/3; display:block; border-radius:8px; background:#0b0f14; }
+  details { border-top:1px solid var(--line); padding:10px 16px; }
+  details summary { cursor:pointer; color:var(--ink2); }
+  details pre { margin-top:8px; }
+  #tip { position:fixed; z-index:50; pointer-events:none; display:none; max-width:420px; padding:7px 10px; border-radius:6px; font-size:12px;
+         background:var(--ink); color:var(--surface); box-shadow:0 4px 14px rgba(0,0,0,.22); }
+  #tip b { font-weight:600; }
+  #tip .tr { display:flex; justify-content:space-between; gap:16px; font-variant-numeric:tabular-nums; }
+  .empty { padding:28px 16px; color:var(--mute); }
+  @media (max-width:1180px) {
+    .task-grid { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+    .task-grid > div:nth-child(3) { grid-column:1 / -1; border-left:0; border-top:1px solid var(--line); }
+    .views { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
+    .views .view:nth-child(3) { grid-column:1 / -1; }
+    .ro-wrap { min-height:0; } .ro { position:static; }
+    .init { grid-template-columns:minmax(0,1fr); }
+  }
+  @media (max-width:760px) {
+    .task-grid, .views, .lower { grid-template-columns:minmax(0,1fr); }
+    .task-grid > div + div, .lower > div + div { border-left:0; border-top:1px solid var(--line); }
+    .three { aspect-ratio:4/3; flex:none; }
+    .top { flex-wrap:wrap; height:auto; padding:6px 16px; } .transport { top:0; }
+  }
+  @media (prefers-reduced-motion:reduce) { * { scroll-behavior:auto !important; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">抓放任务回放</div>
+  <select id="runSel" aria-label="选择任务"></select>
+  <label><input type="checkbox" id="follow" checked> 跟随实时任务</label>
+  <span class="status" id="status"></span>
+  <span class="sp"></span>
+  <a id="exportBtn" href="#">导出为单个 HTML</a>
+  <button class="btn" id="themeBtn" title="切换浅色 / 深色">深色</button>
+</header>
+<!-- 指令入口（预留）：/api/capabilities 的 command 为 true 时启用，提交到 POST /api/command -->
+<form class="cmd" id="cmdBar" autocomplete="off">
+  <label for="cmdInput">任务指令</label>
+  <input id="cmdInput" placeholder="例如：把桌面上的物体都放进篓子" disabled>
+  <button class="btn" id="cmdSend" type="submit" disabled>发送</button>
+  <span class="note" id="cmdNote">指令入口尚未接入模型，当前由 Claude Code 会话读图并下发任务</span>
+</form>
+<main>
+  <section class="panel" id="secTask">
+    <div class="hd"><h2>任务总览</h2><div class="kpis" id="kpis"></div></div>
+    <div class="instr" id="instr"></div>
+    <div class="gantt" id="gantt"></div>
+    <div class="legend" id="ganttLegend"></div>
+    <div class="task-grid">
+      <div><h3>各环节合计</h3><div class="tot" id="totals"></div></div>
+      <div><h3>场景（头部相机）</h3><canvas id="headCv"></canvas>
+        <div class="mute" style="margin-top:6px;font-size:12px">轮廓：<span class="s-ok">绿 成功</span>、<span class="s-bad">红 失败</span>、白 未执行、虚线 跳过 / 容器；十字为模型给出的像素点；点击轮廓选择该物体</div></div>
+      <div>
+        <div class="tabs" id="taskTabs">
+          <button data-tab="timing" class="on">执行明细</button><button data-tab="plan">模型输入与规划</button><button data-tab="raw">模型输入原文</button>
+        </div>
+        <div class="scroll" id="tabBody"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel" id="secObj" style="display:none">
+    <div class="obj-hd">
+      <h2>回放</h2>
+      <div class="nav"><button class="btn" id="prevObj" title="上一项（↑）">‹</button><select id="objSel" aria-label="选择物体"></select><button class="btn" id="nextObj" title="下一项（↓）">›</button></div>
+      <div class="chips" id="objChips"></div>
+    </div>
+    <div class="obj-msg" id="objMsg"></div>
+    <ul class="hints" id="objHints"></ul>
+    <div class="views">
+      <div class="view">
+        <div class="vbar"><b>腕部相机</b>
+          <label><input type="checkbox" id="ovMask" checked><span class="ln" style="background:#22d3ee"></span>掩码</label>
+          <label><input type="checkbox" id="ovEst" checked><span class="ln" style="background:#4ade80"></span>立方体估计</label>
+          <label><input type="checkbox" id="ovCoarse" checked><span class="ln" style="background:#fb923c"></span>头部粗定位</label>
+          <label><input type="checkbox" id="ovGrip"><span class="ln" style="background:#9ca3af"></span>夹爪遮挡区</label>
+        </div>
+        <canvas id="wristCv"></canvas>
+      </div>
+      <div class="view">
+        <div class="vbar"><b>三维视图</b>
+          <span class="seg" id="viewSeg"><button data-v="iso" class="on">斜视</button><button data-v="top">俯视</button><button data-v="front">正视</button><button data-v="side">侧视</button></span>
+          <span class="seg" id="zoomSeg"><button data-z="0.8" title="放大">放大</button><button data-z="1.25" title="缩小">缩小</button></span>
+          <label><input type="checkbox" id="followTcp"> 视角跟随夹爪</label>
+        </div>
+        <div class="three"><canvas id="threeCv"></canvas>
+          <div class="leg3"><span><span class="ln" style="background:var(--pc-est)"></span>当前估计</span><span><span class="ln dash" style="color:var(--pc-coarse)"></span>头部粗定位</span>
+            <span><span class="ln" style="background:var(--pc-cam)"></span>相机视野</span><span><span class="ln" style="background:var(--ink)"></span>夹爪</span><span class="mute">轨迹颜色为所处环节</span></div>
+          <div class="tip3">拖动旋转，Shift + 拖动平移，Ctrl / ⌘ + 滚轮缩放，双击复位</div></div>
+      </div>
+      <div class="view">
+        <div class="vbar"><b>当前帧</b></div>
+        <div class="ro-wrap"><div class="ro"><table id="readout"></table></div></div>
+      </div>
+    </div>
+    <div class="transport">
+      <div class="tbar">
+        <button class="btn" id="stepBack" title="上一帧（←）">上一帧</button>
+        <button class="btn" id="playBtn" title="播放 / 暂停（空格）">播放</button>
+        <button class="btn" id="stepFwd" title="下一帧（→）">下一帧</button>
+        <span class="seg" id="rateSeg"><button data-r="0.5">0.5×</button><button data-r="1" class="on">1×</button><button data-r="2">2×</button><button data-r="4">4×</button></span>
+        <span class="time" id="timeLbl"></span>
+      </div>
+      <canvas id="tlCv"></canvas>
+    </div>
+    <div class="tracks" id="tracks"></div>
+    <div class="lower">
+      <div><h3>各阶段统计</h3><div class="scroll" id="phaseTbl"></div></div>
+      <div><h3>事件</h3><div class="scroll" id="events"></div></div>
+    </div>
+    <div class="init" id="initBox">
+      <div><h3>跟踪初始化</h3><canvas id="initCv"></canvas>
+        <div class="mute" style="margin-top:6px;font-size:12px"><span style="color:#fb923c">橙</span> 头部预测轮廓；<span style="color:#a78bfa">紫虚线</span> 可能区；圆点为候选（数字为得分，绿色为选中）；
+          <span style="color:#22d3ee">青</span> 选中的掩码；<span style="color:#facc15">黄</span> 交给跟踪器的提示点</div></div>
+      <div><h3>初始化候选</h3><div class="scroll" id="initTbl"></div></div>
+    </div>
+    <details><summary>结果原文</summary><pre id="resultPre"></pre></details>
+  </section>
+  <div class="panel empty" id="emptyBox" style="display:none">还没有任务记录。执行一次 clear / take / servo 之后，这里会显示任务的时间线与回放。</div>
+</main>
+<div id="tip"></div>
+<!--EXPORT-->
+<script>
+"use strict";
+// ============================================================================
+// 数据来源：/api/runs、/api/run/<id>、/api/run/<id>/frames/<物体>（见 viz.py）；导出的单文件页面由 window.EXPORT 提供。
+// 坐标约定：图像坐标为原图（1280 × 960）像素；三维量在执行该物体的机械臂的基座系下，单位 m。
+// ============================================================================
+const EX = window.EXPORT || null;
+const $ = id => document.getElementById(id);
+const S = { runs:[], runId:null, run:null, D:null, raw:{}, pre:{}, preBusy:false, fr:[], spans:[], still:[], obj:null, t:0, fi:0, tEnd:1, playing:false, rate:1,
+            version:-1, hoverT:null, tab:"timing", tracks:[], evHits:[], frameUrls:[], roKey:null, lastTs:null, caps:{command:false} };
+const FONT = '-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif';
+const STILL_V = 0.005;       // TCP 速度低于该值视为静止 m/s
+const STILL_MIN = 0.3;       // 静止持续不少于该时长才标出 s
+
+const STAGES = [
+  {key:"plan", label:"规划（未运动）"}, {key:"observe", label:"观察容器"}, {key:"approach", label:"接近"}, {key:"descend", label:"下探"},
+  {key:"close", label:"夹紧"}, {key:"carry", label:"抬起、搬运"}, {key:"open", label:"释放"}, {key:"other", label:"其他"},
+  {key:"fail", label:"失败的尝试"}, {key:"gap", label:"间隔与结束"},
+];
+const STAGE_LABEL = Object.fromEntries(STAGES.map(s => [s.key, s.label]));
+const SEG_KEY = {approach:"approach", descend:"descend", close:"close", lift_carry:"carry", open:"open"};   // result.segments_s 的键 → 环节
+const PHASE_LABEL = {observe:"观察", approach:"接近", transit:"过渡", pregrasp:"预抓取", final:"末段"};
+const ARM_LABEL = {left:"左臂", right:"右臂"};
+const KIND_LABEL = {take:"抓取并放入", observe:"观察容器", approach:"接近"};
+const MODE_LABEL = {top:"顶部下抓", side:"侧向抓取", pinch:"捏取", rim:"夹住边沿", observe:"观察"};
+const EVENT_LABEL = {
+  init:"选择跟踪目标", track_start:"跟踪器启动完成", tracking:"开始逐帧跟踪", track_start_rejected:"跟踪起始帧被拒绝", open:"张开夹爪",
+  final_check:"末段检查", final_shift:"末段修正", retarget:"更新目标位姿", descend_to_pregrasp:"下降到预抓取位", detour:"绕行",
+  retry_from_home:"回 home 后重试", alt_pose:"更换抓取姿态", grasp_lost:"物体脱落", put_back:"放回原处", stop:"停止", freeze:"固定尺寸估计",
+  track_reseed:"重新给定跟踪目标", track_reseed_failed:"重新给定跟踪目标失败", track_reseed_inconsistent:"重新给定的目标与估计不符",
+  track_restart:"重新启动跟踪", track_restart_failed:"重新启动跟踪失败", holding_stop:"夹持物体时停止", retry_skipped:"重试被跳过的物体",
+};
+const EVENT_KEY = new Set(["retry_from_home", "grasp_lost", "final_shift", "tracking", "alt_pose", "put_back", "detour", "stop", "holding_stop",
+                           "track_start_rejected", "track_restart", "descend_to_pregrasp"]);
+const eventBad = e => /rejected|failed|lost|stop|retry_from_home|put_back|inconsistent/.test(e.kind) || e.ok === false;
+
+// ---------- 通用 ----------
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const fmt = (v, d = 1) => (v === null || v === undefined || !Number.isFinite(+v)) ? "–" : (+v).toFixed(d);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
+const baseName = k => String(k).replace(/#\d+$/, "").replace(/@(left|right)$/, "");
+const median = a => { if (!a.length) return null; const b = [...a].sort((x, y) => x - y), m = b.length >> 1; return b.length % 2 ? b[m] : (b[m-1] + b[m]) / 2; };
+const V = {
+  add:(a, b) => [a[0]+b[0], a[1]+b[1], a[2]+b[2]], sub:(a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]], mul:(a, s) => [a[0]*s, a[1]*s, a[2]*s],
+  dot:(a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2], cross:(a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  unit:a => { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/n, a[1]/n, a[2]/n]; },
+  dist:(a, b) => Math.hypot(a[0]-b[0], a[1]-b[1], a[2]-b[2]),
+};
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-9)))), m = raw / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; }
+const tickText = (v, step) => fmt(v, step >= 1 ? 0 : step >= 0.1 ? 1 : 2);
+
+let C = {};
+function readTokens() {
+  const cs = getComputedStyle(document.documentElement), g = n => cs.getPropertyValue(n).trim();
+  C = { surface:g("--surface"), inset:g("--inset"), ink:g("--ink"), ink2:g("--ink2"), mute:g("--mute"), line:g("--line"), line2:g("--line2"), grid:g("--grid"),
+        accent:g("--accent"), ok:g("--ok"), bad:g("--bad"), warn:g("--warn"), est:g("--pc-est"), coarse:g("--pc-coarse"), cam:g("--pc-cam"), st:{} };
+  for (const s of STAGES) C.st[s.key] = g("--st-" + s.key);
+  // 曲线的系列色：按固定顺序取用，同一系列的颜色不随其他系列的增减变化
+  C.series = ["approach", "descend", "close", "carry", "open", "observe", "plan"].map(k => C.st[k]);
+}
+function rgba(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16 & 255},${n >> 8 & 255},${n & 255},${a})`; }
+const onFill = stage => (stage === "carry" || stage === "other" || stage === "gap") ? "#0b0b0b" : "#ffffff";   // 色块内文字的颜色
+
+function fit(cv) {   // 画布按显示尺寸与设备像素比设置分辨率，返回 [ctx, 宽, 高]（CSS 像素）
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1, w = Math.round(r.width * d), h = Math.round(r.height * d);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  const ctx = cv.getContext("2d"); ctx.setTransform(d, 0, 0, d, 0, 0);
+  return [ctx, r.width, r.height];
+}
+function tip(html, ev) {
+  const el = $("tip");
+  if (!html) { el.style.display = "none"; return; }
+  el.innerHTML = html; el.style.display = "block";
+  const w = el.offsetWidth, h = el.offsetHeight;
+  el.style.left = clamp(ev.clientX + 14, 4, innerWidth - w - 4) + "px";
+  el.style.top = (ev.clientY + 18 + h > innerHeight ? ev.clientY - h - 10 : ev.clientY + 18) + "px";
+}
+
+// ---------- 图像 ----------
+const IM = new Map();      // 地址 → {img, ok, tries}
+function getImg(url) {     // 已解码的图像；尚未就绪时返回 null，就绪后自动重绘。实时任务的图像由后台线程写盘，暂时取不到时重试
+  if (!url) return null;
+  let e = IM.get(url);
+  if (!e) {
+    e = {img:null, ok:false, tries:0}; IM.set(url, e);
+    const load = () => {
+      const im = new Image(); e.tries++;
+      im.onload = () => { e.img = im; e.ok = true; schedule(F_FRAME | F_IMG); };
+      im.onerror = () => { if (e.tries < 5) setTimeout(load, 300 * e.tries); };
+      im.src = (e.tries > 1 && !url.startsWith("data:")) ? `${url}?retry=${e.tries}` : url;
+    };
+    load();
+  }
+  return e.ok ? e.img : null;
+}
+const imgUrl = rel => !rel ? null : (EX ? EX.images[rel] : `/files/${encodeURIComponent(S.runId)}/${rel}`);
+
+// ---------- 加载 ----------
+async function api(path, opt) {
+  const r = await fetch(path, Object.assign({cache:"no-store"}, opt || {}));
+  if (!r.ok) throw new Error(`${path} ${r.status}`);
+  return r.json();
+}
+async function loadRuns() {
+  S.runs = EX ? [{id:EX.run.id, title:EX.run.title, t0:EX.run.t0, seconds:EX.run.seconds}] : await api("/api/runs");
+  const byDay = new Map();
+  for (const r of S.runs) { const d = r.t0 ? new Date(r.t0 * 1000).toLocaleDateString("zh-CN") : "–"; if (!byDay.has(d)) byDay.set(d, []); byDay.get(d).push(r); }
+  $("runSel").innerHTML = [...byDay].map(([d, rs]) => `<optgroup label="${esc(d)}">` + rs.map(r => {
+    const t = r.t0 ? new Date(r.t0 * 1000).toLocaleTimeString("zh-CN", {hour12:false}) : "";
+    const cnt = r.n_take ? `　${r.n_done}/${r.n_take} 次成功` : "";
+    return `<option value="${esc(r.id)}">${r.live ? "● " : ""}${t}　${esc(r.title || r.kind || "")}${cnt}${r.seconds ? "　" + fmt(r.seconds, 0) + " s" : ""}${r.error ? "　出错" : ""}</option>`;
+  }).join("") + "</optgroup>").join("");
+  if (S.runId && S.runs.some(r => r.id === S.runId)) $("runSel").value = S.runId;
+  $("emptyBox").style.display = S.runs.length ? "none" : "";
+  $("secTask").style.display = S.runs.length ? "" : "none";
+}
+async function selectRun(id, objKey) {
+  S.runId = id; S.raw = {}; S.pre = {}; S.obj = null; S.run = null; play(false);
+  $("runSel").value = id;
+  await refreshRun(objKey);
+}
+async function refreshRun(objKey) {
+  if (!S.runId) return;
+  S.run = EX ? EX.run : await api(`/api/run/${encodeURIComponent(S.runId)}`);
+  S.D = derive(S.run);
+  const order = S.run.order || [];
+  let want = objKey && S.run.objects[objKey] ? objKey : S.obj;
+  if (!want || !S.run.objects[want]) {
+    if (S.run.live) want = order[order.length - 1];
+    else want = order.find(k => S.run.objects[k].kind !== "observe") || order[0];
+  }
+  $("status").textContent = S.run.live ? "进行中" : (S.run.error ? "出错：" + S.run.error : `已结束`);
+  $("status").title = S.run.error || "";
+  $("exportBtn").href = EX ? "#" : `/api/run/${encodeURIComponent(S.runId)}/export`;
+  if (want && want !== S.obj) await selectObj(want, false);
+  else if (S.obj) await loadFrames();
+  schedule(F_TASK);
+  loadAllFrames();
+}
+async function loadAllFrames() {
+  // 后台读取各件的帧记录（不含图像），得到每件开始运动前的时间，用于任务时间线与明细表中的“规划（未运动）”
+  if (S.preBusy) return;
+  S.preBusy = true;
+  const id = S.runId; let changed = false;
+  try {
+    for (const k of S.run.order) {
+      const o = S.run.objects[k];
+      if (S.pre[k] !== undefined || o.status === "running") continue;
+      let raw = S.raw[k];
+      if (!raw || raw.length < o.n_frames) {
+        raw = EX ? (EX.frames[k] || []) : await api(`/api/run/${encodeURIComponent(id)}/frames/${encodeURIComponent(k)}`);
+        if (S.runId !== id) return;
+        if (k !== S.obj) S.raw[k] = raw;
+      }
+      S.pre[k] = preMotion(raw); changed = true;
+    }
+  } catch (e) { /* 读取失败时明细表中该列为空，不影响其余内容 */ }
+  finally { S.preBusy = false; }
+  if (changed && S.runId === id) { S.D = derive(S.run); schedule(F_TASK); }
+}
+function preMotion(raw) {   // 一件开始后 TCP 第一次离开起点（超过 5 mm）的时刻；此前只做规划，机械臂不动
+  const fr = raw.filter(f => f.tcp).sort((a, b) => a.t - b.t);
+  if (fr.length < 2) return 0;
+  for (const f of fr) if (V.dist(f.tcp, fr[0].tcp) > 0.005) return Math.max(0, f.t);
+  return 0;
+}
+async function selectObj(key, user = true) {
+  if (!S.run || !S.run.objects[key]) return;
+  for (const u of S.frameUrls) IM.delete(u);          // 释放上一项的图像
+  S.frameUrls = []; S.obj = key; S.fr = []; S.t = 0; S.fi = 0; S.roKey = null; T3.fitKey = null; play(false);
+  if (user) $("follow").checked = false;
+  $("secObj").style.display = "";
+  await loadFrames();
+  if (!(S.run.live && $("follow").checked)) setT(0);
+  if (!EX) history.replaceState(null, "", `#run=${encodeURIComponent(S.runId)}&obj=${encodeURIComponent(key)}`);
+  schedule(F_TASK);
+}
+async function loadFrames() {
+  const key = S.obj, o = curObj(); if (!o) return;
+  const have = S.raw[key] || [];
+  const more = EX ? (EX.frames[key] || []).slice(have.length)
+                  : await api(`/api/run/${encodeURIComponent(S.runId)}/frames/${encodeURIComponent(key)}?since=${have.length}`);
+  if (key !== S.obj) return;
+  S.raw[key] = have.concat(more);
+  prepare(o, S.raw[key]);
+  for (const f of S.fr) { const u = imgUrl(f.image); if (u && !IM.has(u)) { S.frameUrls.push(u); getImg(u); } }
+  if (S.run.live && $("follow").checked) setT(S.tEnd); else setT(S.t);
+  schedule(F_OBJ);
+}
+async function poll() {
+  if (EX) return;
+  try {
+    const lv = await api("/api/live");
+    if (lv.version !== S.version) {
+      S.version = lv.version;
+      if ($("follow").checked && lv.id && lv.live && lv.id !== S.runId) { await loadRuns(); await selectRun(lv.id); }
+      else if (lv.id === S.runId) {
+        const wasLive = S.run && S.run.live;
+        await refreshRun();
+        if ($("follow").checked && S.run.live && S.run.order.length) {
+          const last = S.run.order[S.run.order.length - 1];
+          if (last !== S.obj) await selectObj(last, false);
+        }
+        if (wasLive && !S.run.live) await loadRuns();
+      }
+    } else if (S.run && S.run.live) schedule(F_TASK);      // 进行中的任务：时间线随时间延伸
+  } catch (e) { $("status").textContent = "连接失败：" + e.message; }
+  setTimeout(poll, 600);
+}
+const curObj = () => (S.run && S.obj) ? (S.run.objects || {})[S.obj] : null;
+
+// ---------- 由任务记录推出的量 ----------
+function derive(run) {
+  const objs = run.objects || {}, order = run.order || [], now = Date.now() / 1000;
+  const planS = (run.plan && run.plan.plan_s) || 0;
+  const tEnd = run.live ? Math.max(0, now - run.t0) : (run.seconds ?? Math.max(0, ...order.map(k => objs[k].t0 - run.t0 + (objs[k].seconds || 0))));
+  const att = order.map((k, i) => {
+    const o = objs[k], r = o.result || {}, t0 = o.t0 - run.t0, retried = (o.events || []).some(e => e.kind === "retry_from_home");
+    const dur = o.seconds != null ? o.seconds : Math.max(0, tEnd - t0);
+    const segs = []; let t = t0;
+    if (o.kind === "observe" || o.kind === "approach") segs.push({key:o.kind, t0, t1:t0 + dur});   // 只观察 / 只接近：整段为一个环节
+    else {
+      const ss = r.segments_s || {}, sum = Object.values(ss).reduce((x, v) => x + v, 0);
+      // 规划失败后回 home 重试的一件：分段只记录了第二次尝试，之前的时间（第一次规划与回 home）排在最前
+      if (retried && o.status !== "running" && dur - sum > 0.05) { segs.push({key:"other", t0:t, t1:t + dur - sum}); t += dur - sum; }
+      for (const [k2, v] of Object.entries(ss)) { segs.push({key:SEG_KEY[k2] || "other", t0:t, t1:t + v}); t += v; }
+      if (t0 + dur - t > 0.05) segs.push({key:(o.status === "failed" && !Object.keys(ss).length) ? "fail" : (o.status === "running" ? "approach" : "other"), t0:t, t1:t0 + dur});
+    }
+    const pre = S.pre[k];                                   // 开始运动前的时间：从第一个环节中分出“规划（未运动）”
+    if (pre >= 0.3 && segs.length && segs[0].key !== "fail" && !retried) {
+      const s0 = segs[0], cut = Math.min(s0.t1, s0.t0 + pre);
+      segs.splice(0, 1, {key:"plan", t0:s0.t0, t1:cut}, {key:s0.key, t0:cut, t1:s0.t1});
+    }
+    return {key:k, i, o, name:baseName(k), arm:o.arm, kind:o.kind, status:o.status, t0, t1:t0 + dur, dur, segs, r};
+  });
+  const gaps = []; let cur = 0;
+  for (const a of [...att].sort((x, y) => x.t0 - y.t0)) { if (a.t0 - cur > 0.3) gaps.push({t0:cur, t1:a.t0}); cur = Math.max(cur, a.t1); }
+  if (tEnd - cur > 0.3) gaps.push({t0:cur, t1:tEnd, end:true});
+  const tot = Object.fromEntries(STAGES.map(s => [s.key, 0]));
+  tot.plan = planS;
+  for (const a of att) {
+    if (a.status === "failed") tot.fail += a.dur;
+    else for (const s of a.segs) tot[s.key] += s.t1 - s.t0;
+  }
+  tot.gap = gaps.reduce((s, g) => s + g.t1 - g.t0, 0);
+  const takes = att.filter(a => a.kind !== "observe");
+  const doneNames = new Set(takes.filter(a => a.status === "done").map(a => a.name));
+  const planned = run.plan && run.plan.order ? run.plan.order.length : new Set(takes.map(a => a.name)).size;
+  const failed = att.filter(a => a.status === "failed");
+  const place = takes.some(a => a.kind === "take") && run.kind !== "grasp_test";      // 任务目标是否为“放入容器”
+  return { planS, tEnd, total:planS + tEnd, att, gaps, tot, takes, done:doneNames.size, planned, failed, place,
+           failS:failed.reduce((s, a) => s + a.dur, 0), skipped:(run.plan && run.plan.skipped) || [],
+           med:median(takes.filter(a => a.status === "done").map(a => a.dur)), arms:[...new Set(att.map(a => a.arm))].sort() };
+}
+function phaseStage(phase, kind) {   // 帧记录中的阶段名称 → 环节
+  const p = String(phase || "");
+  if (/回 home/.test(p)) return "other";
+  if (/规划/.test(p)) return "plan";
+  if (/下探/.test(p)) return "descend";
+  if (/夹紧/.test(p)) return "close";
+  if (/抬起|搬运|抬高|放回/.test(p)) return "carry";
+  if (/释放|松开/.test(p)) return "open";
+  if (/observe|approach|transit|pregrasp|final|运动/.test(p)) return kind === "observe" ? "observe" : "approach";
+  return "other";
+}
+const phaseLabel = p => PHASE_LABEL[p] || p || "–";
+const armGeom = arm => { const g = S.run && S.run.geom; return (g && g.arms && g.arms[arm]) || null; };
+function tableOf(o) {   // 桌面平面（该臂基座系）
+  const g = armGeom(o.arm);
+  if (g && g.table_p && g.table_n) return {p:g.table_p, n:V.unit(g.table_n)};
+  const info = o.info || {}, q = info.foot || (info.fp && info.fp.centre) || [0, 0, 0];
+  return {p:[0, 0, q[2]], n:[0, 0, 1]};
+}
+const heightOf = (tb, p) => V.dot(V.sub(p, tb.p), tb.n);
+const onTable = (tb, p) => V.sub(p, V.mul(tb.n, heightOf(tb, p)));
+function gripperR(arm, f) {
+  // 夹爪姿态（列：接近方向、b、开合方向，基座系）：帧记录只有 TCP、相机光心与光轴，由它们与手眼常数（法兰系下的相机位置与光轴）对应求出
+  const g = armGeom(arm);
+  if (!g || !g.cam_p || !f.tcp || !f.cam || !f.cam_axis) return null;
+  const a1 = g.cam_p, a2 = [g.cam_R[0][2], g.cam_R[1][2], g.cam_R[2][2]], b1 = V.sub(f.cam, f.tcp), b2 = f.cam_axis;
+  const t1 = V.unit(a2), t2 = V.unit(V.cross(a2, a1)), t3 = V.cross(t1, t2);
+  const s1 = V.unit(b2), s2 = V.unit(V.cross(b2, b1)), s3 = V.cross(s1, s2);
+  const col = j => [0, 1, 2].map(i => s1[i] * t1[j] + s2[i] * t2[j] + s3[i] * t3[j]);
+  return [col(0), col(1), col(2)];
+}
+function prepare(o, raw) {   // 帧按时间排序，并计算高度、速度、夹爪姿态、阶段区间、静止区间
+  const tb = tableOf(o);
+  const fr = raw.map((f, k) => Object.assign({}, f, {k})).sort((a, b) => (a.t - b.t) || (a.k - b.k));
+  if (!fr.some(f => /规划/.test(f.phase || ""))) {
+    // 每件开头到下发第一个运动目标之前只做规划，机械臂不动。2026-11-16 及之前的记录没有为这一段命名，运动记录帧沿用了上一件
+    // 最后的阶段名称（例如“释放”），这里按运动情况改标：起点不动的帧为“规划”；规划失败回 home 的帧为“回 home 并重新规划”
+    const tPre = preMotion(raw), liveRe = o.kind === "observe" ? /observe/ : /approach|transit/;
+    const retry = (o.events || []).some(e => e.kind === "retry_from_home");
+    for (const f of fr) {
+      if (!f.motion) break;                                 // 出现感知帧：已在接近
+      const live = liveRe.test(f.phase || "");
+      if (f.t < tPre - 1e-6 && !(live && tPre - f.t <= 1.0)) { f.phase = "规划"; continue; }
+      if (live) break;
+      f.phase = retry ? "回 home 并重新规划" : "规划";
+    }
+  }
+  let ref = null;
+  for (const f of fr) {
+    f.stage = phaseStage(f.phase, o.kind);
+    if (f.goal_tcp) f.gh = heightOf(tb, f.goal_tcp);
+    if (!f.tcp) continue;
+    f.h = heightOf(tb, f.tcp); f.R = gripperR(o.arm, f);
+    if (!ref) { f.v = 0; ref = f; continue; }
+    const dt = f.t - ref.t;
+    if (dt >= 0.04) { f.ds = V.dist(f.tcp, ref.tcp); f.dt = dt; f.v = f.ds / dt; ref = f; } else f.v = ref.v;
+  }
+  const tEnd = Math.max(o.seconds || 0, fr.length ? fr[fr.length - 1].t : 0, 0.5);
+  const spans = [];
+  for (const f of fr) {
+    const s = spans[spans.length - 1];
+    if (!s || s.phase !== f.phase) spans.push({phase:f.phase, stage:f.stage, t0:spans.length ? Math.max(0, f.t) : 0, n:1, path:0, vmax:0}); else s.n++;
+  }
+  spans.forEach((s, i) => { s.t1 = i + 1 < spans.length ? spans[i + 1].t0 : tEnd; });
+  const still = []; let cur = null;
+  for (const f of fr) {
+    if (f.dt == null) continue;
+    if (f.v < STILL_V) { if (cur && Math.abs(cur.t1 - (f.t - f.dt)) < 1e-6) cur.t1 = f.t; else { cur = {t0:f.t - f.dt, t1:f.t}; still.push(cur); } }
+    else cur = null;
+  }
+  S.still = still.filter(s => s.t1 - s.t0 >= STILL_MIN);
+  for (const f of fr) {
+    if (f.dt == null) continue;
+    const mid = f.t - f.dt / 2, s = spans.find(s => mid >= s.t0 && mid < s.t1) || spans[spans.length - 1];
+    if (s) { s.path += f.ds; s.vmax = Math.max(s.vmax, f.v); }
+  }
+  for (const s of spans) s.still = S.still.reduce((a, q) => a + Math.max(0, Math.min(q.t1, s.t1) - Math.max(q.t0, s.t0)), 0);
+  S.fr = fr; S.spans = spans; S.tEnd = tEnd;
+}
+function frameAt(t) {   // 时刻 t 所在的帧：最后一个 t 不晚于该时刻的帧
+  const fr = S.fr; let lo = 0, hi = fr.length - 1, ans = 0;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (fr[m].t <= t + 1e-6) { ans = m; lo = m + 1; } else hi = m - 1; }
+  return ans;
+}
+function lastEst(i) { for (let k = Math.min(i, S.fr.length - 1); k >= 0; k--) if (S.fr[k].est) return S.fr[k].est; return null; }
+
+// ---------- 重绘调度 ----------
+const F_FRAME = 1, F_OBJ = 2, F_TASK = 4, F_IMG = 8;
+let dirty = 0, raf = 0;
+function schedule(flags = F_FRAME) { dirty |= flags; if (!raf) raf = requestAnimationFrame(flush); }
+function flush() {
+  raf = 0; const d = dirty; dirty = 0;
+  if (!S.run) return;
+  if (d & F_TASK) renderTask();
+  if (d & (F_TASK | F_OBJ)) renderObjStatic();
+  if (d & (F_TASK | F_IMG)) { drawScene(); drawInit(); }
+  renderFrame();
+}
+
+// ============================================================================
+// 任务总览
+// ============================================================================
+const mark = st => st === "done" ? '<span class="s-ok">✓</span>' : st === "failed" ? '<span class="s-bad">✕</span>' : st === "running" ? '<span class="s-run">●</span>' : "";
+function statusText(a) {
+  if (a.status === "running") return '<span class="s-run">● 进行中</span>';
+  if (a.status === "done") return `<span class="s-ok">✓ ${a.kind === "take" && S.D && S.D.place ? "已放入" : "完成"}</span>`;
+  return '<span class="s-bad">✕ 失败</span>';
+}
+function attemptNotes(a) {
+  const o = a.o, r = a.r, ev = o.events || [], n = [];
+  if (r.error) n.push(r.error);
+  else if (a.kind !== "observe" && a.status === "failed") n.push(r.dropped ? `夹紧后脱落（${r.dropped_at || "位置未记录"}）` : (r.grasped === false ? "没有夹到" : "未放入容器"));
+  if (ev.some(e => e.kind === "retry_from_home")) n.push("规划失败，回 home 后重新接近");
+  const alt = ev.filter(e => e.kind === "alt_pose").length; if (alt) n.push(`更换抓取姿态 ${alt} 次`);
+  if (ev.some(e => e.kind === "put_back")) n.push("已放回原处");
+  if (a.kind === "observe" && r.cached) n.push("沿用另一条臂的观察结果");
+  return n;
+}
+function renderTask() {
+  const run = S.run, D = S.D;
+  // 指标
+  const k = [];
+  k.push(`<div class="kpi"><b>${fmt(D.total, 1)}</b>s 总用时${D.planS ? `（含任务规划 ${fmt(D.planS, 1)} s）` : ""}</div>`);
+  if (D.takes.length) k.push(`<div class="kpi"><b>${D.done} / ${D.planned}</b>${D.place ? "件放入容器" : "项完成"}</div>`);
+  if (D.place && D.done > 1) k.push(`<div class="kpi"><b>${fmt(D.total / D.done, 1)}</b>s 每件平均（总用时 ÷ 放入件数）</div>`,
+                                     `<div class="kpi"><b>${fmt(D.med, 1)}</b>s 成功的单件用时中位数</div>`);
+  if (D.failed.length) k.push(`<div class="kpi bad"><b>${D.failed.length}</b>次失败，占用 ${fmt(D.failS, 1)} s</div>`);
+  if (D.skipped.length) k.push(`<div class="kpi"><b>${D.skipped.length}</b>件规划时跳过</div>`);
+  $("kpis").innerHTML = k.join("");
+  $("instr").innerHTML = run.instruction ? `指令：<b>${esc(run.instruction)}</b>` : "";
+  renderGantt(); renderTotals(); renderTab(); renderObjSel();
+}
+function renderGantt() {
+  const D = S.D, t0 = -D.planS, span = Math.max(D.tEnd - t0, 1), X = t => 100 * (t - t0) / span;
+  const plotW = Math.max(200, $("gantt").clientWidth - 76);
+  const lanes = D.arms.map(a => ({key:a, label:ARM_LABEL[a] || a, slim:false})).concat([{key:"misc", label:"其他", slim:true}]);
+  const step = niceStep(span / Math.max(4, Math.floor(plotW / 90)));
+  let ticks = "", axis = "";
+  for (let v = 0; v <= span + 1e-6; v += step) { ticks += `<div class="g-tick" style="left:${100 * v / span}%"></div>`; axis += `<span style="left:${100 * v / span}%">${tickText(v, step)}${v === 0 ? " s" : ""}</span>`; }
+  const blocks = lane => {
+    if (lane === "misc") {
+      let h = D.planS ? `<div class="blk plain" data-g="plan" style="left:0;width:${X(0)}%"><span class="sg" style="flex:1;background:var(--st-plan)"></span></div>` : "";
+      D.gaps.forEach((g, i) => { h += `<div class="blk plain" data-g="${i}" style="left:${X(g.t0)}%;width:${X(g.t1) - X(g.t0)}%"><span class="sg hatch" style="flex:1;background-color:var(--st-gap)"></span></div>`; });
+      return h;
+    }
+    return D.att.filter(a => a.arm === lane).map(a => {
+      const w = X(a.t1) - X(a.t0), px = w / 100 * plotW;
+      const segs = a.segs.map(s => `<span class="sg${s.key === "fail" ? " hatch" : ""}" style="flex:${Math.max(s.t1 - s.t0, 0.001)} 0 0;background-color:var(--st-${s.key})"></span>`).join("");
+      const nm = px >= 30 ? `<span class="nm">${a.status === "failed" ? "✕ " : ""}${esc(a.key)}</span>` : "";
+      return `<button class="blk${a.status === "failed" ? " failed" : ""}${a.key === S.obj ? " sel" : ""}" data-k="${esc(a.key)}" style="left:${X(a.t0)}%;width:${w}%">${segs}${nm}</button>`;
+    }).join("");
+  };
+  $("gantt").innerHTML = `<div>${lanes.map(l => `<div class="g-lab${l.slim ? " slim" : ""}">${l.label}</div>`).join("")}</div>
+    <div class="g-plot" id="gPlot">${ticks}${lanes.map(l => `<div class="g-lane${l.slim ? " slim" : ""}">${blocks(l.key)}</div>`).join("")}
+    <div class="g-axis">${axis}</div><div class="g-cur" id="gCur"></div></div>`;
+  $("ganttLegend").innerHTML = STAGES.filter(s => D.tot[s.key] > 0.005 || s.key === "approach").map(s =>
+    `<span><i class="${s.key === "fail" || s.key === "gap" ? "hatch" : ""}" style="background-color:var(--st-${s.key})"></i>${s.label}</span>`).join("");
+  moveGanttCursor();
+}
+function moveGanttCursor() {
+  const el = $("gCur"), D = S.D, a = D && D.att.find(a => a.key === S.obj);
+  if (!el || !a) { if (el) el.style.display = "none"; return; }
+  el.style.display = "block"; el.style.left = (100 * (a.t0 + Math.min(S.t, a.dur) + D.planS) / Math.max(D.tEnd + D.planS, 1)) + "%";
+}
+function ganttTip(el) {
+  const D = S.D;
+  if (el.dataset.g === "plan") return `<b>任务规划</b><div class="tr"><span>拍照、头部分割、选臂预检、排序</span><span>${fmt(D.planS, 2)} s</span></div>`;
+  if (el.dataset.g != null) { const g = D.gaps[+el.dataset.g]; return `<b>${g.end ? "结束：回 home、拍照" : "间隔：换臂回 home、各件之间的计算"}</b><div class="tr"><span>${fmt(g.t0 + D.planS, 1)} – ${fmt(g.t1 + D.planS, 1)} s</span><span>${fmt(g.t1 - g.t0, 1)} s</span></div>`; }
+  const a = D.att.find(a => a.key === el.dataset.k); if (!a) return "";
+  let h = `<b>${esc(a.key)}</b>　${ARM_LABEL[a.arm] || a.arm}　${KIND_LABEL[a.kind] || a.kind}<div class="tr"><span>开始于 ${fmt(a.t0 + D.planS, 1)} s</span><span>用时 ${fmt(a.dur, 1)} s</span></div>`;
+  for (const s of a.segs) h += `<div class="tr"><span>${STAGE_LABEL[s.key]}</span><span>${fmt(s.t1 - s.t0, 2)} s</span></div>`;
+  const n = attemptNotes(a); if (n.length) h += `<div style="margin-top:4px">${esc(n.join("；")).slice(0, 300)}</div>`;
+  return h;
+}
+function renderTotals() {
+  const D = S.D, rows = STAGES.filter(s => D.tot[s.key] > 0.005), mx = Math.max(...rows.map(s => D.tot[s.key]), 1e-6);
+  $("totals").innerHTML = rows.map(s => `<span>${s.label}</span>
+    <span><div class="bar${s.key === "fail" || s.key === "gap" ? " hatch" : ""}" style="width:${100 * D.tot[s.key] / mx}%;background-color:var(--st-${s.key})"></div></span>
+    <span class="v">${fmt(D.tot[s.key], 1)} s</span><span class="p">${fmt(100 * D.tot[s.key] / D.total, 0)}%</span>`).join("") +
+    `<span class="mute" style="grid-column:1 / -1;font-size:12px;margin-top:6px">“规划（未运动）”含任务开始时的规划与各件开始运动前的规划；成功的抓取按分段计入各环节，失败的尝试整段计入“失败的尝试”；“其他”为分段记录之外的时间。</span>`;
+}
+function renderTab() {
+  const run = S.run, D = S.D, el = $("tabBody");
+  for (const b of $("taskTabs").children) b.classList.toggle("on", b.dataset.tab === S.tab);
+  if (S.tab === "raw") { el.innerHTML = `<pre>${esc(JSON.stringify(run.request, null, 1))}</pre>`; return; }
+  if (S.tab === "timing") {
+    const cols = ["plan", "approach", "descend", "close", "carry", "open", "other"];
+    const mx = Object.fromEntries(cols.map(c => [c, Math.max(1e-6, ...D.att.map(a => a.segs.filter(s => s.key === c).reduce((x, s) => x + s.t1 - s.t0, 0)))]));
+    el.innerHTML = `<table class="tb dense"><tr><th class="r">#</th><th>物体</th><th>臂</th><th>结果</th><th class="r">用时 s</th>` +
+      cols.map(c => `<th class="r">${c === "carry" ? "搬运" : c === "plan" ? "规划" : STAGE_LABEL[c]}</th>`).join("") + `<th class="r">末段修正</th><th>说明</th></tr>` +
+      D.att.map(a => {
+        const sv = a.r.servo || a.r, seg = c => a.segs.filter(s => s.key === c).reduce((x, s) => x + s.t1 - s.t0, 0);
+        const cell = c => { const v = seg(c); return v > 0.005 && (a.kind !== "observe" || c === "plan") ? `<td class="r" style="background:${rgba(C.st[c], 0.08 + 0.42 * v / mx[c])}">${fmt(v, 1)}</td>` : `<td class="r mute">–</td>`; };
+        const notes = attemptNotes(a).join("；");
+        return `<tr class="click${a.key === S.obj ? " sel" : ""}" data-k="${esc(a.key)}"><td class="r">${a.i + 1}</td><td>${esc(a.key)}</td><td>${ARM_LABEL[a.arm] || esc(a.arm)}</td>
+          <td>${statusText(a)}</td><td class="r"><b>${fmt(a.dur, 1)}</b></td>${cols.map(cell).join("")}
+          <td class="r">${sv.final_corrections != null ? `${sv.final_corrections} 次${sv.final_corrected_mm ? " / " + fmt(sv.final_corrected_mm, 0) + " mm" : ""}` : "–"}</td>
+          <td class="note" title="${esc(notes)}">${esc(notes)}</td></tr>`;
+      }).join("") + `</table><div class="mute" style="font-size:12px;margin-top:6px">各环节用时单位为 s；“规划”为该件开始后机械臂尚未运动的时间，“搬运”含抬起；底色越深表示该环节在本次任务各件中用时越长。点击一行查看回放。</div>`;
+    return;
+  }
+  // 模型输入与规划
+  const req = run.request || {}, plan = run.plan || {}, objs = req.objects || (req.point ? [{name:"target", point:req.point, height_cm:req.height_cm, text:req.text}] : []);
+  const order = plan.order || [], feas = plan.feasible || {}, arms = plan.arms || {}, tg = plan.targets || {}, skip = Object.fromEntries((plan.skipped || []).map(x => [x.name, x.reason]));
+  const rows = [...objs].sort((a, b) => { const i = order.indexOf(a.name), j = order.indexOf(b.name); return (i < 0 ? 99 : i) - (j < 0 ? 99 : j); });
+  for (const c of (req.containers || (req.container ? [req.container] : []))) rows.push(Object.assign({_container:true}, c));
+  const yn = v => v == null ? "–" : v ? '<span class="s-ok">可达</span>' : '<span class="s-bad">不可达</span>';
+  el.innerHTML = `<table class="tb"><tr><th class="r">顺序</th><th>物体</th><th>分割提示词</th><th class="r">模型给的高度 cm</th><th class="r">高度初值 / 上界 cm</th>
+      <th>左臂</th><th>右臂</th><th>执行臂</th><th>抓取方式</th><th class="r">夹持力</th><th>结果</th></tr>` + rows.map(o => {
+      const at = D.att.filter(a => a.name === o.name && a.kind !== "observe"), last = at[at.length - 1], i = order.indexOf(o.name), t = tg[o.name] || {};
+      const res = o._container ? '<span class="mute">容器</span>' : skip[o.name] ? `<span class="s-skip">– 跳过：${esc(skip[o.name])}</span>`
+        : !at.length ? '<span class="mute">未执行</span>' : `${statusText(last)}${at.length > 1 ? `（共 ${at.length} 次尝试）` : ""}`;
+      return `<tr class="${last ? "click" : ""}${last && last.key === S.obj ? " sel" : ""}" data-k="${last ? esc(last.key) : ""}"><td class="r">${i >= 0 ? i + 1 : "–"}</td><td>${esc(o.name)}</td>
+        <td>${esc([].concat(o.text || []).join(" / ") || "（点提示）")}</td><td class="r">${o.height_cm ? [].concat(o.height_cm).map(v => fmt(v, 0)).join(" – ") : "–"}</td>
+        <td class="r">${t.h0 != null ? `${fmt(t.h0 * 100)} / ${fmt(t.h_up * 100)}` : "–"}</td><td>${yn(feas[o.name] && feas[o.name].left)}</td><td>${yn(feas[o.name] && feas[o.name].right)}</td>
+        <td>${arms[o.name] ? ARM_LABEL[arms[o.name]] : "–"}</td><td>${o._container ? "–" : esc(MODE_LABEL[o.grasp] || o.grasp || "自动")}</td>
+        <td class="r">${o.force_n != null ? fmt(o.force_n, 1) + " N" : (o._container ? "–" : "缺省")}</td><td>${res}</td></tr>`;
+    }).join("") + `</table>` +
+    ((plan.reordered || []).length ? `<div style="margin-top:8px"><b>顺序调整</b><div class="mute">` + plan.reordered.map(x => `${esc(x.name || x.task)}：第 ${x.from + 1} → 第 ${x.to + 1}（${esc(x.reason)}）`).join("；") + `</div></div>` : "") +
+    ((req.before || []).length ? `<div style="margin-top:6px"><b>先后约束</b> <span class="mute">${req.before.map(b => esc(b.join(" 先于 "))).join("；")}</span></div>` : "") +
+    (!run.plan ? `<div class="mute" style="margin-top:8px">这类任务没有规划记录。</div>` : "");
+}
+function renderObjSel() {
+  const D = S.D, sel = $("objSel");
+  sel.innerHTML = D.att.map(a => `<option value="${esc(a.key)}">${a.i + 1}. ${a.status === "done" ? "✓" : a.status === "failed" ? "✕" : "●"} ${esc(a.key)}　${ARM_LABEL[a.arm] || a.arm}　${fmt(a.dur, 1)} s</option>`).join("");
+  if (S.obj) sel.value = S.obj;
+}
+
+// ---------- 场景（头部相机） ----------
+function pathPoly(ctx, pts, s, close = true) {
+  if (!pts || !pts.length) return;
+  ctx.beginPath(); ctx.moveTo(pts[0][0] * s, pts[0][1] * s);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] * s, pts[i][1] * s);
+  if (close) ctx.closePath();
+}
+function tag(ctx, txt, x, y, col = "#fff", bg = "rgba(0,0,0,.62)") {
+  ctx.font = `12px ${FONT}`; ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
+  const w = ctx.measureText(txt).width;
+  ctx.fillStyle = bg; ctx.fillRect(x - 3, y - 13, w + 6, 17);
+  ctx.fillStyle = col; ctx.fillText(txt, x, y);
+}
+function drawScene() {
+  const cv = $("headCv"), [ctx, W, H] = fit(cv), run = S.run, sc = run && run.scene; if (W < 20) return;
+  ctx.fillStyle = "#0b0f14"; ctx.fillRect(0, 0, W, H);
+  if (!sc) { ctx.fillStyle = "#93a1b3"; ctx.font = `12px ${FONT}`; ctx.fillText("没有场景记录", 12, 22); return; }
+  const im = getImg(imgUrl(sc.image)); if (im) ctx.drawImage(im, 0, 0, W, H);
+  const s = W / sc.size[0], D = S.D, order = (run.plan || {}).order || [], selName = S.obj ? baseName(S.obj) : null;
+  const skip = new Set(D.skipped.map(x => x.name));
+  for (const it of sc.items) {
+    if (!it.contour || !it.contour.length) continue;
+    const at = D.att.filter(a => a.name === it.name && a.kind !== "observe"), last = at[at.length - 1], isSel = it.name === selName;
+    const col = it.role === "container" ? "#e5e7eb" : last ? (last.status === "done" ? "#4ade80" : last.status === "failed" ? "#f87171" : "#facc15") : "#ffffff";
+    ctx.setLineDash(it.role === "container" || skip.has(it.name) ? [5, 4] : []);
+    ctx.lineWidth = isSel ? 3 : 1.6; ctx.strokeStyle = col; pathPoly(ctx, it.contour, s);
+    if (isSel) { ctx.fillStyle = "rgba(255,255,255,.16)"; ctx.fill(); }
+    ctx.stroke(); ctx.setLineDash([]);
+    const xs = it.contour.map(p => p[0]), ys = it.contour.map(p => p[1]), k = order.indexOf(it.name);
+    tag(ctx, `${k >= 0 ? (k + 1) + ". " : ""}${it.name}`, clamp(Math.min(...xs) * s, 4, W - 80), Math.max(16, Math.min(...ys) * s - 5), col);
+  }
+  const req = run.request || {};
+  for (const o of (req.objects || []).concat(req.containers || (req.container ? [req.container] : []), req.point ? [{point:req.point}] : [])) {
+    if (!o.point) continue; const x = o.point[0] * s, y = o.point[1] * s;
+    ctx.strokeStyle = "#000"; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - 5, y); ctx.lineTo(x + 5, y); ctx.moveTo(x, y - 5); ctx.lineTo(x, y + 5); ctx.stroke();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.2; ctx.stroke();
+  }
+  for (const p of sc.paths || []) {            // 搬运路径：只画选中物体的，避免互相遮挡
+    if (p.obj !== S.obj) continue;
+    ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); pathPoly(ctx, p.uv, s, false); ctx.stroke(); ctx.setLineDash([]);
+    const e = p.uv[p.uv.length - 1]; ctx.fillStyle = "#22d3ee"; ctx.beginPath(); ctx.arc(e[0] * s, e[1] * s, 4, 0, 7); ctx.fill();
+    tag(ctx, `搬运高度 ${p.label}${p.over && p.over.length ? "，越过 " + p.over.join("、") : ""}`, 8, H - 8, "#a5f3fc");
+  }
+}
+function sceneHit(ev) {   // 点击位置所在的物体轮廓（面积最小者优先）
+  const sc = S.run && S.run.scene; if (!sc) return null;
+  const r = $("headCv").getBoundingClientRect(), u = (ev.clientX - r.left) / r.width * sc.size[0], v = (ev.clientY - r.top) / r.height * sc.size[1];
+  let best = null;
+  for (const it of sc.items) {
+    const c = it.contour || []; let inside = false, area = 0;
+    for (let i = 0, j = c.length - 1; i < c.length; j = i++) {
+      if ((c[i][1] > v) !== (c[j][1] > v) && u < (c[j][0] - c[i][0]) * (v - c[i][1]) / (c[j][1] - c[i][1]) + c[i][0]) inside = !inside;
+      area += c[j][0] * c[i][1] - c[i][0] * c[j][1];
+    }
+    if (inside && (!best || Math.abs(area) < best.area)) best = {name:it.name, area:Math.abs(area)};
+  }
+  return best && best.name;
+}
+
+// ============================================================================
+// 回放：选中的一项
+// ============================================================================
+function renderObjStatic() {
+  const o = curObj(), a = S.D.att.find(a => a.key === S.obj); if (!o || !a) return;
+  const r = o.result || {}, sv = r.servo || r, chips = [];
+  chips.push(`${ARM_LABEL[o.arm] || esc(o.arm)}`, KIND_LABEL[o.kind] || esc(o.kind), statusText(a), `用时 <b>${fmt(a.dur, 1)} s</b>`, `${S.fr.length} 帧`);
+  if (r.mode && o.kind !== "observe") chips.push(`${MODE_LABEL[r.mode] || esc(r.mode)}${sv.tilt != null ? `，倾角 ${fmt(sv.tilt, 0)}°` : ""}`);
+  if (r.width_closed_m != null) chips.push(`夹紧后两指间距 ${fmt(r.width_closed_m * 1000, 0)} mm（指令 ${fmt(r.close_width_m * 1000, 0)} mm）`);
+  if (r.force_n != null) chips.push(`夹持力 ${fmt(r.force_n, 1)} N${r.force_set_n != null ? `（上限 ${fmt(r.force_set_n, 1)} N）` : ""}`);
+  if (sv.coarse_to_final_mm != null) chips.push(`头部粗定位与最终估计相差 ${fmt(sv.coarse_to_final_mm, 0)} mm`);
+  if (r.carry_height != null) chips.push(`搬运高度 ${fmt(r.carry_height * 100, 0)} cm${(r.over || []).length ? "，越过 " + esc(r.over.join("、")) : ""}`);
+  $("objChips").innerHTML = chips.map(c => `<span>${c}</span>`).join("");
+  const notes = attemptNotes(a);
+  $("objMsg").innerHTML = notes.length ? `<span class="${a.status === "failed" ? "err" : ""}">${esc(notes.join("；"))}</span>` : "";
+  // 由记录直接得到的耗时事实
+  const ev = o.events || [], hints = [];
+  const planS = S.spans.filter(s => s.stage === "plan").reduce((x, s) => x + s.t1 - s.t0, 0);
+  if (planS >= 1) hints.push(`开始运动前的规划用了 ${fmt(planS, 1)} s，这段时间机械臂不动`);
+  const stillAp = S.spans.filter(s => s.stage === "approach" || s.stage === "observe").reduce((x, s) => x + s.still, 0);
+  if (stillAp >= 1) hints.push(`${o.kind === "observe" ? "观察" : "接近"}阶段有 ${fmt(stillAp, 1)} s TCP 静止（时间线“静止”一行标出了各区间）`);
+  const fs = ev.filter(e => e.kind === "final_shift").length; if (fs >= 2) hints.push(`末段修正 ${fs} 次`);
+  const rj = ev.filter(e => e.kind === "track_start_rejected").length; if (rj) hints.push(`跟踪起始帧被拒绝 ${rj} 次，每次重新选择目标并重启跟踪器`);
+  const rt = ev.find(e => e.kind === "retry_from_home"); if (rt) hints.push(`${fmt(rt.t, 1)} s 时从当前位置规划失败，回 home 后重新接近`);
+  const ts = ev.find(e => e.kind === "track_start"); if (ts && ts.seconds) hints.push(`跟踪器启动耗时 ${fmt(ts.seconds, 1)} s（${fmt(ts.t, 1)} s 完成）`);
+  let gapMax = 0, gapAt = 0; for (let i = 1; i < S.fr.length; i++) { const g = S.fr[i].t - S.fr[i - 1].t; if (g > gapMax) { gapMax = g; gapAt = S.fr[i - 1].t; } }
+  if (gapMax >= 0.8) hints.push(`${fmt(gapAt, 1)} s 起有 ${fmt(gapMax, 1)} s 没有图像帧记录`);
+  $("objHints").innerHTML = hints.map(h => `<li>${esc(h)}</li>`).join("");
+  $("objSel").value = S.obj; $("prevObj").disabled = a.i === 0; $("nextObj").disabled = a.i === S.D.att.length - 1;
+  // 各阶段统计
+  $("phaseTbl").innerHTML = S.spans.length ? `<table class="tb"><tr><th>阶段</th><th class="r">起止 s</th><th class="r">用时 s</th><th class="r">静止 s</th><th class="r">TCP 路程 cm</th><th class="r">平均速度 cm/s</th><th class="r">最高速度 cm/s</th><th class="r">帧数</th></tr>` +
+    S.spans.map((s, i) => { const d = s.t1 - s.t0; return `<tr class="click" data-t="${s.t0}"><td><span class="sw" style="background:var(--st-${s.stage})"></span>${esc(phaseLabel(s.phase))}</td>
+      <td class="r">${fmt(s.t0, 1)} – ${fmt(s.t1, 1)}</td><td class="r"><b>${fmt(d, 1)}</b></td><td class="r"${s.still >= 0.5 ? ' style="color:var(--warn)"' : ""}>${fmt(s.still, 1)}</td>
+      <td class="r">${fmt(s.path * 100, 0)}</td><td class="r">${fmt(d > 0 ? s.path * 100 / d : 0, 1)}</td><td class="r">${fmt(s.vmax * 100, 1)}</td><td class="r">${s.n}</td></tr>`; }).join("") +
+    `</table><div class="mute" style="font-size:12px;margin-top:6px">阶段按帧记录中的阶段名称划分；静止指 TCP 速度低于 ${STILL_V * 1000} mm/s 且持续不少于 ${STILL_MIN} s。</div>` : '<span class="mute">这一项没有帧记录。</span>';
+  $("events").innerHTML = ev.length ? `<table class="tb"><tr><th class="r">时刻 s</th><th>事件</th><th>内容</th></tr>` + ev.map(e =>
+    `<tr class="click" data-t="${e.t}"><td class="r">${fmt(e.t, 2)}</td><td${eventBad(e) ? ' class="s-bad"' : ""}>${esc(EVENT_LABEL[e.kind] || e.kind)}</td><td class="wrap">${esc(eventDetail(e))}</td></tr>`).join("") + `</table>`
+    : '<span class="mute">没有事件记录。</span>';
+  $("resultPre").textContent = JSON.stringify(o.result, null, 1);
+  buildTracks(o);
+  renderInitTbl(o);
+}
+function eventDetail(e) {
+  return Object.entries(e).filter(([k, v]) => !["t", "kind"].includes(k) && v !== "" && v != null)
+    .map(([k, v]) => `${k} = ${typeof v === "object" ? JSON.stringify(v) : v}`).join("，");
+}
+
+// ---------- 播放 ----------
+function setT(t) { S.t = clamp(t, 0, S.tEnd); S.fi = S.fr.length ? frameAt(S.t) : 0; schedule(); }
+function play(on) {
+  S.playing = on && S.fr.length > 1; $("playBtn").textContent = S.playing ? "暂停" : "播放";
+  if (!S.playing) return;
+  $("follow").checked = false;
+  if (S.t >= S.tEnd - 1e-3) S.t = 0;
+  S.lastTs = null; requestAnimationFrame(tick);
+}
+function tick(ts) {
+  if (!S.playing) return;
+  if (S.lastTs != null) { const t = S.t + (ts - S.lastTs) / 1000 * S.rate; if (t >= S.tEnd) { setT(S.tEnd); play(false); return; } setT(t); }
+  S.lastTs = ts; requestAnimationFrame(tick);
+}
+function stepFrame(d) { if (!S.fr.length) return; play(false); $("follow").checked = false; const i = clamp(S.fi + d, 0, S.fr.length - 1); setT(S.fr[i].t); S.fi = i; }
+function shownFrame() {   // 画面显示的帧：当前帧的图像尚未就绪时保持最近一张已就绪的图像，不清空画面
+  const fr = S.fr, ready = f => { const e = IM.get(imgUrl(f.image)); return e && e.ok; };
+  for (let i = Math.min(S.fi, fr.length - 1); i >= 0; i--) if (ready(fr[i])) return fr[i];
+  for (let i = S.fi + 1; i < fr.length; i++) if (ready(fr[i])) return fr[i];
+  return null;
+}
+function renderFrame() {
+  const o = curObj(); if (!o) return;
+  drawWrist(o); draw3d(o); drawTimeline(o); for (const tr of S.tracks) drawTrack(tr.cv, tr.def);
+  const f = S.fr[S.fi];
+  $("timeLbl").innerHTML = S.fr.length ? `<b>${fmt(S.t, 2)}</b> / ${fmt(S.tEnd, 1)} s　第 ${S.fi + 1} / ${S.fr.length} 帧　${f ? esc(phaseLabel(f.phase)) : ""}` : "没有帧记录";
+  if (S.roKey !== S.obj + ":" + S.fi + ":" + S.fr.length) { S.roKey = S.obj + ":" + S.fi + ":" + S.fr.length; renderReadout(o, f); }
+  moveGanttCursor();
+}
+
+// ---------- 腕部相机 ----------
+function box2(ctx, c, s) {
+  ctx.beginPath();
+  for (const [a, b] of BOX_EDGES) { if (!c[a] || !c[b]) continue; ctx.moveTo(c[a][0] * s, c[a][1] * s); ctx.lineTo(c[b][0] * s, c[b][1] * s); }
+  ctx.stroke();
+}
+function drawWrist(o) {
+  const cv = $("wristCv"), [ctx, W, H] = fit(cv); if (W < 20) return;
+  const f = shownFrame(), cur = S.fr[S.fi];
+  if (!f) {
+    ctx.fillStyle = "#0b0f14"; ctx.fillRect(0, 0, W, H); ctx.fillStyle = "#93a1b3"; ctx.font = `13px ${FONT}`; ctx.textAlign = "left"; ctx.textBaseline = "alphabetic";
+    ctx.fillText(S.fr.length ? "图像加载中…" : (o.kind === "observe" && (o.result || {}).cached ? "沿用另一条臂的观察结果，没有运动与图像记录" : "这一项没有图像帧记录"), 14, 26);
+    return;
+  }
+  ctx.drawImage(IM.get(imgUrl(f.image)).img, 0, 0, W, H);
+  const s = W / 1280;
+  if ($("ovGrip").checked && o.info && o.info.gripper_contour) { ctx.fillStyle = "rgba(156,163,175,.3)"; pathPoly(ctx, o.info.gripper_contour, s); ctx.fill(); }
+  if ($("ovCoarse").checked && f.coarse_uv) { ctx.strokeStyle = "#fb923c"; ctx.lineWidth = 1.5; box2(ctx, f.coarse_uv, s); }
+  if ($("ovMask").checked && f.contour && f.contour.length) { ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2; pathPoly(ctx, f.contour, s); ctx.fillStyle = "rgba(34,211,238,.14)"; ctx.fill(); ctx.stroke(); }
+  if ($("ovEst").checked && f.cuboid_uv) { ctx.strokeStyle = "#4ade80"; ctx.lineWidth = 2; box2(ctx, f.cuboid_uv, s); }
+  const bad = !f.motion && (!f.tracked || f.reject);
+  tag(ctx, phaseLabel(f.phase) + (f.motion ? "" : f.tracked ? (f.reject ? `　掩码未采用：${f.reject}` : "　感知帧") : "　跟踪丢失"), 10, 22, bad ? "#fca5a5" : "#fff");
+  if (cur && f !== cur) tag(ctx, "当前帧的图像加载中", 10, H - 10, "#fde68a");
+}
+
+// ---------- 三维视图 ----------
+const BOX_EDGES = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+const BOX_FACES = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+const T3 = { az:0, el:0.6, dist:1, target:[0, 0, 0], az0:0, fitKey:null, preset:"iso" };
+function cuboid(c, axis, L, W, H, n) {   // 与 viz.cuboid_corners 的顶点顺序相同：前 4 个为底面，后 4 个为顶面
+  const a = V.unit(V.sub(axis, V.mul(n, V.dot(axis, n)))), b = V.cross(n, a);
+  const base = [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([sa, sb]) => V.add(V.add(c, V.mul(a, sa * L / 2)), V.mul(b, sb * W / 2)));
+  return base.concat(base.map(p => V.add(p, V.mul(n, H))));
+}
+function obox(c, ux, uy, uz) {           // 中心 + 三个半轴向量的长方体
+  const base = [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([sa, sb]) => V.sub(V.add(V.add(c, V.mul(ux, sa)), V.mul(uy, sb)), uz));
+  return base.concat(base.map(p => V.add(p, V.mul(uz, 2))));
+}
+function fit3d(o) {   // 取景：目标的粗定位、容器、TCP 轨迹的包围范围；基座一侧在画面近处
+  const info = o.info || {}, tb = tableOf(o), pts = [];
+  if (info.fp) pts.push(...cuboid(info.fp.centre, info.fp.axis, info.fp.length, info.fp.width, info.h0 || 0.05, tb.n));
+  if (info.box) pts.push(...cuboid(info.box.centre, info.box.axis, info.box.length, info.box.width, info.box.height || 0.1, tb.n));
+  for (const f of S.fr) { if (f.tcp) pts.push(f.tcp); if (f.est) pts.push(f.est.centre); }
+  if (!pts.length) pts.push([-0.3, -0.2, 0], [-0.5, 0.2, 0.3]);
+  const lo = [0, 1, 2].map(i => Math.min(...pts.map(p => p[i]))), hi = [0, 1, 2].map(i => Math.max(...pts.map(p => p[i])));
+  T3.lo = lo; T3.hi = hi;
+  T3.centre = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+  T3.radius = Math.max(0.12, V.dist(lo, hi) / 2);
+  T3.az0 = Math.atan2(-T3.centre[1], -T3.centre[0]);      // 从目标区域指向基座原点的方位
+  setView(T3.preset);
+}
+function setView(name) {
+  T3.preset = name; T3.target = T3.centre.slice(); T3.dist = T3.radius * 3.1;
+  if (name === "top") { T3.az = T3.az0; T3.el = 1.553; }
+  else if (name === "front") { T3.az = T3.az0; T3.el = 0.1; }
+  else if (name === "side") { T3.az = T3.az0 + Math.PI / 2; T3.el = 0.1; }
+  else { T3.az = T3.az0 + 0.6; T3.el = 0.56; }
+  for (const b of $("viewSeg").children) b.classList.toggle("on", b.dataset.v === name);
+}
+function camera3(W, H) {
+  const ce = Math.cos(T3.el), se = Math.sin(T3.el);
+  const pos = V.add(T3.target, [T3.dist * ce * Math.cos(T3.az), T3.dist * ce * Math.sin(T3.az), T3.dist * se]);
+  const f = V.unit(V.sub(T3.target, pos)), r = V.unit(V.cross(f, [0, 0, 1])), u = V.cross(r, f), focal = Math.min(W, H);
+  const NEAR = 0.03;
+  const view = p => { const d = V.sub(p, pos); return [V.dot(d, r), V.dot(d, u), V.dot(d, f)]; };
+  const scr = q => [W / 2 + focal * q[0] / q[2], H / 2 - focal * q[1] / q[2], q[2]];
+  return { pos, f, r, u, focal,
+    proj(p) { const q = view(p); return q[2] < NEAR ? null : scr(q); },
+    seg(a, b) {   // 线段裁剪到近平面之前
+      let qa = view(a), qb = view(b);
+      if (qa[2] < NEAR && qb[2] < NEAR) return null;
+      if (qa[2] < NEAR) { const k = (NEAR - qa[2]) / (qb[2] - qa[2]); qa = [qa[0] + (qb[0] - qa[0]) * k, qa[1] + (qb[1] - qa[1]) * k, NEAR]; }
+      if (qb[2] < NEAR) { const k = (NEAR - qb[2]) / (qa[2] - qb[2]); qb = [qb[0] + (qa[0] - qb[0]) * k, qb[1] + (qa[1] - qb[1]) * k, NEAR]; }
+      return [scr(qa), scr(qb)];
+    } };
+}
+function draw3d(o) {
+  const cv = $("threeCv"), [ctx, W, H] = fit(cv); if (W < 20) return;
+  ctx.clearRect(0, 0, W, H);
+  if (T3.fitKey !== S.obj + ":" + (S.fr.length > 0)) { T3.fitKey = S.obj + ":" + (S.fr.length > 0); fit3d(o); }
+  const info = o.info || {}, tb = tableOf(o), n = tb.n, f = S.fr[S.fi], geom = (S.run.geom || {}), ga = armGeom(o.arm);
+  if ($("followTcp").checked && f && f.tcp) T3.target = f.tcp.slice();
+  const cm = camera3(W, H);
+  const line = (pts, color, lw = 1.5, dash = null, close = false) => {
+    ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.setLineDash(dash || []); ctx.beginPath();
+    const m = pts.length + (close ? 1 : 0);
+    for (let i = 0; i + 1 < m; i++) { const s = cm.seg(pts[i], pts[(i + 1) % pts.length]); if (s) { ctx.moveTo(s[0][0], s[0][1]); ctx.lineTo(s[1][0], s[1][1]); } }
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  const text = (p, txt, color) => { const q = cm.proj(p); if (!q) return; ctx.font = `11px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
+    ctx.lineWidth = 3; ctx.strokeStyle = C.inset; ctx.strokeText(txt, q[0], q[1] - 4); ctx.fillStyle = color; ctx.fillText(txt, q[0], q[1] - 4); };
+  // 桌面网格（10 cm）
+  const tz = (x, y) => tb.p[2] - (n[0] * (x - tb.p[0]) + n[1] * (y - tb.p[1])) / n[2];
+  const gx0 = Math.floor((T3.lo[0] - 0.12) * 10) / 10, gx1 = Math.ceil((T3.hi[0] + 0.12) * 10) / 10, gy0 = Math.floor((T3.lo[1] - 0.12) * 10) / 10, gy1 = Math.ceil((T3.hi[1] + 0.12) * 10) / 10;
+  const P = (x, y) => [x, y, tz(x, y)];
+  const q4 = [P(gx0, gy0), P(gx1, gy0), P(gx1, gy1), P(gx0, gy1)].map(p => cm.proj(p));
+  if (q4.every(Boolean)) { ctx.fillStyle = C.surface; ctx.beginPath(); q4.forEach((q, i) => i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])); ctx.closePath(); ctx.fill(); }
+  for (let x = gx0; x <= gx1 + 1e-6; x += 0.1) line([P(x, gy0), P(x, gy1)], C.grid, 1);
+  for (let y = gy0; y <= gy1 + 1e-6; y += 0.1) line([P(gx0, y), P(gx1, y)], C.grid, 1);
+  line([P(gx0, gy0), P(gx1, gy0), P(gx1, gy1), P(gx0, gy1)], C.line2, 1, null, true);
+  // 面：其他物体、容器、粗定位、当前估计、夹爪，按远近排序后绘制
+  const faces = [], labels = [];
+  const addBox = (c8, st) => { BOX_FACES.forEach((fc, i) => { if (st.open && i === 1) return; faces.push({pts:fc.map(k => c8[k]), st}); }); };
+  for (const ob of info.obstacles || []) {
+    if (!ob.foot) continue;
+    const L = ob.length || 2 * (ob.radius || 0.02), Wd = ob.width || 2 * (ob.radius || 0.02);
+    if (ob.foot[0] < gx0 - 0.3 || ob.foot[0] > gx1 + 0.3 || ob.foot[1] < gy0 - 0.3 || ob.foot[1] > gy1 + 0.3) continue;
+    const c8 = cuboid(ob.foot, ob.axis || [1, 0, 0], L, Wd, ob.h_up || 0.05, n);
+    addBox(c8, {fill:rgba(C.mute, 0.14), stroke:C.mute, lw:1});
+    labels.push({p:V.add(ob.foot, V.mul(n, ob.h_up || 0.05)), txt:ob.name, color:C.ink2});
+  }
+  if (info.box) { const b = info.box, c8 = cuboid(b.centre, b.axis, b.length, b.width, b.height || b.rim_h || 0.1, n);
+    addBox(c8, {fill:rgba(C.ink2, 0.10), stroke:C.ink2, lw:1.5, open:true}); labels.push({p:V.add(b.centre, V.mul(n, (b.height || b.rim_h || 0.1))), txt:b.rim_h ? "放置位" : "容器", color:C.ink2}); }
+  if (info.fp) addBox(cuboid(info.fp.centre, info.fp.axis, info.fp.length, info.fp.width, info.h0 || 0.03, n), {stroke:C.coarse, lw:1.3, dash:[5, 3]});
+  const est = lastEst(S.fi);
+  if (est) addBox(cuboid(est.centre, est.axis, est.length, est.width, est.height, n), {fill:rgba(C.est, 0.16), stroke:C.est, lw:2});
+  const gp = geom.gripper || {}, FL = gp.finger_len || 0.075, FT = gp.finger_t || 0.007, FW = gp.finger_w || 0.02, BB = gp.body_back || 0.09, BH = gp.body_half || 0.06, BD = gp.body_depth || 0.03;
+  if (f && f.tcp && f.R) {
+    const [ax, by, cz] = f.R, w = (f.width_mm || 0) / 1000, gs = {fill:rgba(C.ink, 0.55), stroke:C.ink, lw:1}, bs = {fill:rgba(C.ink, 0.22), stroke:C.ink2, lw:1};
+    for (const sg of [1, -1]) addBox(obox(V.add(V.add(f.tcp, V.mul(ax, -FL / 2)), V.mul(cz, sg * (w / 2 + FT / 2))), V.mul(by, FW / 2), V.mul(cz, FT / 2), V.mul(ax, FL / 2)), gs);
+    addBox(obox(V.add(f.tcp, V.mul(ax, -(FL + BB / 2))), V.mul(by, BD), V.mul(cz, BH), V.mul(ax, BB / 2)), bs);
+  }
+  const depth = fc => { let s = 0; for (const p of fc.pts) s += V.dot(V.sub(p, cm.pos), cm.f); return s / fc.pts.length; };
+  for (const fc of faces.map(fc => (fc.d = depth(fc), fc)).sort((a, b) => b.d - a.d)) {
+    const q = fc.pts.map(p => cm.proj(p)); if (!q.every(Boolean)) continue;
+    ctx.beginPath(); q.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath();
+    if (fc.st.fill) { ctx.fillStyle = fc.st.fill; ctx.fill(); }
+    ctx.strokeStyle = fc.st.stroke; ctx.lineWidth = fc.st.lw; ctx.setLineDash(fc.st.dash || []); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // TCP 轨迹：桌面上的投影 + 按环节着色的轨迹（已走过的部分加粗）
+  const path = S.fr.filter(x => x.tcp);
+  if (path.length > 1) {
+    line(path.map(x => onTable(tb, x.tcp)), C.line2, 1.2);
+    for (let i = 1; i < path.length; i++) {
+      const past = path[i].t <= S.t + 1e-6;
+      line([path[i - 1].tcp, path[i].tcp], past ? C.st[path[i].stage] : rgba(C.st[path[i].stage], 0.4), past ? 2.6 : 1.3);
+    }
+  }
+  if (f && f.tcp) {
+    line([f.tcp, onTable(tb, f.tcp)], C.ink2, 1, [3, 3]);
+    if (f.goal_tcp && V.dist(f.goal_tcp, f.tcp) > 0.004) {
+      line([f.tcp, f.goal_tcp], C.accent, 1.2, [4, 3]);
+      const g = f.goal_tcp, k = 0.012; line([V.add(g, [k, 0, 0]), V.sub(g, [k, 0, 0])], C.accent, 1.6); line([V.add(g, [0, k, 0]), V.sub(g, [0, k, 0])], C.accent, 1.6); line([V.add(g, [0, 0, k]), V.sub(g, [0, 0, k])], C.accent, 1.6);
+    }
+    // 腕部相机：视锥、光轴与桌面的交点、视野在桌面上的范围
+    if (f.cam && f.R && ga && ga.cam_R) {
+      const camAx = k => V.add(V.add(V.mul(f.R[0], ga.cam_R[0][k]), V.mul(f.R[1], ga.cam_R[1][k])), V.mul(f.R[2], ga.cam_R[2][k]));
+      const cx = camAx(0), cy = camAx(1), cz = camAx(2), fx = ga.fov[0], fy = ga.fov[1];
+      const dirs = [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([sx, sy]) => V.add(V.add(V.mul(cx, sx * fx), V.mul(cy, sy * fy)), cz));
+      const near = dirs.map(d => V.add(f.cam, V.mul(d, 0.05)));
+      for (const p of near) line([f.cam, p], C.cam, 1); line(near, C.cam, 1, null, true);
+      const hit = d => { const den = V.dot(d, n); if (den > -1e-3) return null; const s = V.dot(V.sub(tb.p, f.cam), n) / den; return s > 0 && s < 1.5 ? V.add(f.cam, V.mul(d, s)) : null; };
+      const foot = dirs.map(hit);
+      if (foot.every(Boolean)) {
+        const q = foot.map(p => cm.proj(p));
+        if (q.every(Boolean)) { ctx.fillStyle = rgba(C.cam, 0.07); ctx.beginPath(); q.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.closePath(); ctx.fill(); }
+        line(foot, rgba(C.cam, 0.7), 1, [4, 3], true);
+      }
+      const c0 = hit(cz); if (c0) line([f.cam, c0], rgba(C.cam, 0.55), 1);
+    } else if (f.cam && f.cam_axis) line([f.cam, V.add(f.cam, V.mul(f.cam_axis, 0.1))], C.cam, 1.2);
+    const q = cm.proj(f.tcp); if (q) { ctx.fillStyle = C.surface; ctx.beginPath(); ctx.arc(q[0], q[1], 4.5, 0, 7); ctx.fill(); ctx.fillStyle = C.ink; ctx.beginPath(); ctx.arc(q[0], q[1], 3, 0, 7); ctx.fill(); }
+  }
+  for (const l of labels) text(l.p, l.txt, l.color);
+  if (est) text(V.add(est.centre, V.mul(n, est.height)), baseName(S.obj), C.est);
+  // 基座系坐标轴（左下角）
+  const ox = 34, oy = H - 34, axes = [["x", [1, 0, 0], "#d03b3b"], ["y", [0, 1, 0], "#0f9d3d"], ["z", [0, 0, 1], "#2a78d6"]];
+  ctx.font = `11px ${FONT}`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const [nm, a, col] of axes) { const dx = V.dot(a, cm.r) * 22, dy = -V.dot(a, cm.u) * 22; ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox + dx, oy + dy); ctx.stroke(); ctx.fillStyle = col; ctx.fillText(nm, ox + dx * 1.35, oy + dy * 1.35); }
+  ctx.fillStyle = C.mute; ctx.textAlign = "left"; ctx.fillText(`${ARM_LABEL[o.arm] || o.arm}基座系，网格 10 cm`, 10, 14);
+  if (S.run.geom_fallback) ctx.fillText("夹爪与相机姿态按当前标定常数换算", 10, 30);
+}
+
+// ---------- 时间线 ----------
+const TL = { G:150, R:14 };
+const tlX = (t, W) => TL.G + clamp(t / S.tEnd, 0, 1) * (W - TL.G - TL.R);
+const tlT = (x, W) => clamp((x - TL.G) / (W - TL.G - TL.R), 0, 1) * S.tEnd;
+function rrect(ctx, x, y, w, h, r) { r = Math.min(r, w / 2, h / 2); ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function cursorLines(ctx, W, y0, y1) {
+  if (S.hoverT != null) { const x = Math.round(tlX(S.hoverT, W)) + 0.5; ctx.strokeStyle = C.mute; ctx.lineWidth = 1; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke(); ctx.setLineDash([]); }
+  const x = tlX(S.t, W); ctx.strokeStyle = C.ink; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.stroke();
+}
+function drawTimeline(o) {
+  const cv = $("tlCv"), [ctx, W, H] = fit(cv); if (W < 60) return;
+  ctx.clearRect(0, 0, W, H); ctx.font = `11px ${FONT}`; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  ctx.fillStyle = C.ink2;
+  for (const [nm, y] of [["阶段", 15], ["静止", 39], ["图像帧", 57], ["事件", 74], ["时间 / s", H - 8]]) ctx.fillText(nm, 2, y);
+  const bottom = H - 17, step = niceStep(S.tEnd / Math.max(4, Math.floor((W - TL.G) / 70)));
+  ctx.textAlign = "center";
+  for (let t = 0; t <= S.tEnd + 1e-6; t += step) { const x = Math.round(tlX(t, W)) + 0.5; ctx.strokeStyle = C.grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, 2); ctx.lineTo(x, bottom); ctx.stroke(); ctx.fillStyle = C.mute; ctx.fillText(tickText(t, step), x, H - 8); }
+  ctx.textAlign = "left";
+  for (const s of S.spans) {
+    const x0 = tlX(s.t0, W), w = Math.max(1, tlX(s.t1, W) - x0 - 1.5);
+    ctx.fillStyle = C.st[s.stage]; rrect(ctx, x0, 5, w, 20, 3); ctx.fill();
+    const long = `${phaseLabel(s.phase)} ${fmt(s.t1 - s.t0, 1)} s`, short = phaseLabel(s.phase);
+    const txt = ctx.measureText(long).width + 10 < w ? long : ctx.measureText(short).width + 8 < w ? short : "";
+    if (txt) { ctx.fillStyle = onFill(s.stage); ctx.fillText(txt, x0 + 5, 15.5); }
+  }
+  for (const s of S.still) {
+    const x0 = tlX(s.t0, W), w = Math.max(2, tlX(s.t1, W) - x0);
+    ctx.fillStyle = rgba(C.warn, 0.32); ctx.fillRect(x0, 33, w, 12); ctx.fillStyle = C.warn; ctx.fillRect(x0, 33, w, 1.5);
+    const txt = `${fmt(s.t1 - s.t0, 1)} s`; if (ctx.measureText(txt).width + 6 < w) { ctx.fillStyle = C.ink; ctx.fillText(txt, x0 + 3, 39.5); }
+  }
+  for (const f of S.fr) {
+    const x = tlX(f.t, W);
+    if (f.motion) { ctx.fillStyle = C.mute; ctx.fillRect(x - 0.5, 54, 1, 6); }
+    else { ctx.fillStyle = !f.tracked || f.reject ? C.bad : C.est; ctx.fillRect(x - 1, 50, 2, 14); }
+  }
+  S.evHits = []; const rowEnd = [0, 0];
+  for (const e of [...(o.events || [])].sort((a, b) => a.t - b.t)) {
+    const x = tlX(e.t, W), bad = eventBad(e); S.evHits.push({x, e});
+    ctx.fillStyle = C.surface; ctx.beginPath(); ctx.arc(x, 74, 5, 0, 7); ctx.fill();
+    ctx.fillStyle = bad ? C.bad : C.ink2; ctx.beginPath(); ctx.arc(x, 74, 3.5, 0, 7); ctx.fill();
+    if (!EVENT_KEY.has(e.kind) && !bad) continue;
+    const txt = EVENT_LABEL[e.kind] || e.kind, w = ctx.measureText(txt).width, x0 = Math.min(x - 4, W - w - 4), row = rowEnd[0] <= x0 ? 0 : rowEnd[1] <= x0 ? 1 : -1;
+    if (row < 0) continue;
+    const ty = row ? 101 : 88;
+    ctx.strokeStyle = bad ? C.bad : C.mute; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, 79); ctx.lineTo(x, ty - 6); ctx.stroke();
+    ctx.fillStyle = bad ? C.bad : C.ink2; ctx.fillText(txt, x0, ty); rowEnd[row] = x0 + w + 8;
+  }
+  cursorLines(ctx, W, 0, bottom);
+  const x = tlX(S.t, W); ctx.fillStyle = C.ink; ctx.beginPath(); ctx.moveTo(x - 5, 0); ctx.lineTo(x + 5, 0); ctx.lineTo(x, 6); ctx.closePath(); ctx.fill();
+}
+
+// ---------- 曲线 ----------
+function valAt(pts, t) {   // 时刻 t 的取值：不晚于 t 的最后一个点
+  let v = null; for (const p of pts) { if (p[0] > t + 1e-6) break; if (p[1] != null && Number.isFinite(p[1])) v = p[1]; } return v;
+}
+function buildTracks(o) {
+  const fr = S.fr, c = C.series, last = [...fr].reverse().find(x => x.est), q0 = (fr.find(f => f.joints) || {}).joints;
+  const pts = (pred, val) => fr.filter(pred).map(f => [f.t, val(f)]);
+  const defs = [
+    {title:"TCP 速度", unit:"cm/s", h:92, zero:true, series:[{name:"速度", color:C.ink2, pts:pts(f => f.v != null, f => f.v * 100)}]},
+    {title:"TCP 高度", unit:"cm，相对桌面", h:92, zero:true, series:[{name:"实际", color:c[0], pts:pts(f => f.h != null, f => f.h * 100)}, {name:"指令目标", color:c[1], pts:pts(f => f.gh != null, f => f.gh * 100)}]},
+    {title:"两指间距", unit:"mm", h:84, zero:true, series:[{name:"间距", color:c[2], pts:pts(f => f.width_mm != null, f => f.width_mm)}]},
+    {title:"关节角变化", unit:"°，相对起始", h:132, series:q0 ? q0.map((_, j) => ({name:`关节 ${j + 1}`, color:c[j % c.length], pts:pts(f => f.joints, f => (f.joints[j] - q0[j]) * 180 / Math.PI)})) : []},
+    {title:"估计中心偏差", unit:"mm", h:92, zero:true, dots:true, series:[
+      {name:"与最终估计", color:c[0], pts:pts(f => f.est && last, f => 1000 * Math.hypot(f.est.centre[0] - last.est.centre[0], f.est.centre[1] - last.est.centre[1]))},
+      {name:"末段检查测得", color:c[1], pts:pts(f => f.final_err_mm != null, f => f.final_err_mm)}]},
+    {title:"估计尺寸", unit:"cm", h:104, zero:true, dots:true, series:[["长", "length"], ["宽", "width"], ["高", "height"], ["高度上界", "height_upper"]].map(([nm, k], j) =>
+      ({name:nm, color:c[j], pts:pts(f => f.est, f => f.est[k] * 100)}))},
+    {title:"感知耗时", unit:"ms / 帧", h:84, zero:true, dots:true, series:[{name:"跟踪", color:c[0], pts:pts(f => f.track_ms != null, f => f.track_ms)}, {name:"定位", color:c[1], pts:pts(f => f.est_ms != null, f => f.est_ms)}]},
+  ].filter(d => d.series.some(s => s.pts.length));
+  const box = $("tracks");
+  if (S.tracks.length !== defs.length) {
+    box.innerHTML = defs.map((d, i) => `<canvas data-i="${i}" style="height:${d.h}px" role="img" aria-label="${esc(d.title)}"></canvas>`).join("");
+    S.tracks = [...box.children].map((cv, i) => ({cv, def:defs[i]}));
+    for (const tr of S.tracks) bindScrub(tr.cv);
+  } else S.tracks.forEach((tr, i) => { tr.def = defs[i]; tr.cv.style.height = defs[i].h + "px"; });
+}
+function drawTrack(cv, d) {
+  const [ctx, W, H] = fit(cv); if (W < 60) return;
+  ctx.clearRect(0, 0, W, H);
+  const top = 24, bot = H - 8, G = TL.G;
+  let lo = Infinity, hi = -Infinity;
+  for (const s of d.series) for (const p of s.pts) { if (p[1] == null || !Number.isFinite(p[1])) continue; lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+  if (!Number.isFinite(lo)) { lo = 0; hi = 1; }
+  if (d.zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+  if (hi - lo < 1e-9) hi = lo + 1;
+  const st = niceStep((hi - lo) / 3); lo = Math.floor(lo / st + 1e-9) * st; hi = Math.ceil(hi / st - 1e-9) * st;
+  const Y = v => bot - (v - lo) / (hi - lo) * (bot - top);
+  for (const s of S.spans) { const x0 = tlX(s.t0, W); ctx.fillStyle = rgba(C.st[s.stage], 0.07); ctx.fillRect(x0, top, tlX(s.t1, W) - x0, bot - top); }
+  ctx.font = `10.5px ${FONT}`; ctx.textBaseline = "middle"; ctx.textAlign = "right"; ctx.lineWidth = 1;
+  for (let v = lo; v <= hi + st * 1e-6; v += st) {
+    const y = Math.round(Y(v)) + 0.5; ctx.strokeStyle = Math.abs(v) < st * 1e-6 ? C.line2 : C.grid; ctx.beginPath(); ctx.moveTo(G, y); ctx.lineTo(W - TL.R, y); ctx.stroke();
+    ctx.fillStyle = C.mute; ctx.fillText(tickText(v, st), G - 6, y);
+  }
+  for (const s of d.series) {
+    ctx.strokeStyle = s.color; ctx.lineWidth = 2; ctx.lineJoin = "round"; ctx.beginPath(); let pen = false;
+    for (const p of s.pts) { if (p[1] == null || !Number.isFinite(p[1])) { pen = false; continue; } const x = tlX(p[0], W), y = Y(p[1]); pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true; }
+    ctx.stroke();
+    if (d.dots) for (const p of s.pts) { if (p[1] == null || !Number.isFinite(p[1])) continue; const x = tlX(p[0], W), y = Y(p[1]);
+      ctx.fillStyle = C.surface; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill(); ctx.fillStyle = s.color; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill(); }
+  }
+  cursorLines(ctx, W, top - 4, bot);
+  // 标题、单位与各系列在游标处（悬停时为悬停处）的取值
+  ctx.textAlign = "left"; ctx.fillStyle = C.ink; ctx.font = `600 12px ${FONT}`; ctx.fillText(d.title, 2, 11);
+  const tw = ctx.measureText(d.title).width; ctx.font = `10.5px ${FONT}`; ctx.fillStyle = C.mute; ctx.fillText(d.unit, 8 + tw, 11.5);
+  const tq = S.hoverT != null ? S.hoverT : S.t; let y = 31;
+  for (const s of d.series) {
+    const v = valAt(s.pts, tq);
+    ctx.fillStyle = s.color; ctx.fillRect(2, y - 1.5, 10, 3); ctx.fillStyle = C.ink2; ctx.textAlign = "left"; ctx.fillText(s.name, 16, y);
+    ctx.textAlign = "right"; ctx.fillStyle = C.ink; ctx.fillText(v == null ? "–" : fmt(v, Math.abs(v) >= 100 ? 0 : 1), 110, y); y += 13.5;
+  }
+}
+function bindScrub(cv) {   // 时间线与曲线：按下并拖动定位，移动时显示悬停线
+  let drag = false;
+  const tAt = ev => { const r = cv.getBoundingClientRect(); return tlT(ev.clientX - r.left, r.width); };
+  cv.addEventListener("pointerdown", ev => { drag = true; cv.setPointerCapture(ev.pointerId); play(false); $("follow").checked = false; setT(tAt(ev)); });
+  cv.addEventListener("pointermove", ev => {
+    if (drag) { setT(tAt(ev)); return; }
+    const r = cv.getBoundingClientRect(), x = ev.clientX - r.left;
+    S.hoverT = x >= TL.G - 4 ? tAt(ev) : null; schedule();
+    if (cv.id === "tlCv") {
+      const y = ev.clientY - r.top, hit = (y > 64 && y < 108) ? S.evHits.reduce((b, h) => Math.abs(h.x - x) < 7 && (!b || Math.abs(h.x - x) < Math.abs(b.x - x)) ? h : b, null) : null;
+      tip(hit ? `<b>${esc(EVENT_LABEL[hit.e.kind] || hit.e.kind)}</b>　${fmt(hit.e.t, 2)} s<div>${esc(eventDetail(hit.e)).slice(0, 400)}</div>` : "", ev);
+    }
+  });
+  const end = () => { drag = false; };
+  cv.addEventListener("pointerup", end); cv.addEventListener("pointercancel", end);
+  cv.addEventListener("pointerleave", () => { S.hoverT = null; tip(""); schedule(); });
+}
+
+// ---------- 当前帧 ----------
+function renderReadout(o, f) {
+  const rows = [], info = o.info || {}, tb = tableOf(o), grp = t => rows.push([null, t]);
+  if (f) {
+    grp("运动");
+    rows.push(["阶段", esc(phaseLabel(f.phase)) + `（${STAGE_LABEL[f.stage]}）`], ["时刻", fmt(f.t, 2) + " s"]);
+    if (f.tcp) rows.push(["TCP 位置", f.tcp.map(x => fmt(x * 100, 1)).join("，") + " cm"], ["TCP 高度", fmt(f.h * 100, 1) + " cm（相对桌面）"], ["TCP 速度", fmt((f.v || 0) * 100, 1) + " cm/s"]);
+    if (f.tcp && f.goal_tcp) rows.push(["距指令目标", fmt(V.dist(f.tcp, f.goal_tcp) * 1000, 0) + " mm"]);
+    if (f.width_mm != null) rows.push(["两指间距", fmt(f.width_mm, 1) + " mm"]);
+    if (f.R) { const tilt = Math.acos(clamp(-V.dot(f.R[0], tb.n), -1, 1)) * 180 / Math.PI, cz = f.R[2];
+      rows.push(["接近方向倾角", fmt(tilt, 0) + "°（与竖直向下的夹角）"], ["开合方向", `方位 ${fmt(Math.atan2(cz[1], cz[0]) * 180 / Math.PI, 0)}°，仰角 ${fmt(Math.asin(clamp(V.dot(cz, tb.n), -1, 1)) * 180 / Math.PI, 0)}°`]); }
+    if (f.joints) rows.push(["关节角", f.joints.map(v => fmt(v * 180 / Math.PI, 0)).join("，") + " °"]);
+    if (!f.motion) {
+      grp("感知（本帧）");
+      rows.push(["跟踪", f.tracked ? (f.reject ? `<span class="s-bad">掩码未采用：${esc(f.reject)}</span>` : "有掩码，已采用") : '<span class="s-bad">丢失</span>'],
+                ["跟踪 / 定位耗时", `${fmt(f.track_ms, 0)} / ${fmt(f.est_ms, 0)} ms`]);
+      if (f.consist != null) rows.push(["与估计的重合度", fmt(f.consist, 2)]);
+      if (f.final_err_mm != null) rows.push(["末段检查偏差", `${fmt(f.final_err_mm, 1)} mm${f.final_angle_deg != null ? `，${fmt(f.final_angle_deg, 0)}°` : ""}`]);
+    }
+    const e = lastEst(S.fi);
+    if (e) {
+      grp(f.est ? "立方体估计（本帧）" : "立方体估计（最近一次）");
+      rows.push(["中心", e.centre.map(x => fmt(x * 100, 1)).join("，") + " cm"], ["长 × 宽 × 高", `${fmt(e.length * 100)} × ${fmt(e.width * 100)} × ${fmt(e.height * 100)} cm`],
+                ["高度上界", fmt(e.height_upper * 100) + " cm"], ["重合度", fmt(e.score, 2)], ["视角数", `${e.n_views}${e.refined ? "，已做俯视精修" : ""}${e.frozen ? "，尺寸已固定" : ""}`]);
+      if (f.cam) rows.push(["相机到目标", fmt(V.dist(f.cam, e.centre) * 100, 0) + " cm"]);
+    }
+    if (f.note) rows.push(["备注", esc(f.note)]);
+  }
+  grp("模型与头部粗定位");
+  rows.push(["高度初值 / 上界", `${fmt((info.h0 || 0) * 100)} / ${fmt((info.h_up || 0) * 100)} cm`]);
+  if (info.fp) rows.push(["占地长 × 宽", `${fmt(info.fp.length * 100)} × ${fmt(info.fp.width * 100)} cm`]);
+  $("readout").innerHTML = rows.map(([k, v]) => k === null ? `<tr class="grp"><td colspan="2">${v}</td></tr>` : `<tr><td>${k}</td><td>${v}</td></tr>`).join("");
+}
+
+// ---------- 跟踪初始化 ----------
+function drawInit() {
+  const o = curObj(), it = o && o.init;
+  $("initBox").style.display = it ? "" : "none"; if (!it) return;
+  const cv = $("initCv"), [ctx, W, H] = fit(cv); if (W < 20) return;
+  ctx.fillStyle = "#0b0f14"; ctx.fillRect(0, 0, W, H);
+  const im = getImg(imgUrl(it.image)); if (im) ctx.drawImage(im, 0, 0, W, H);
+  const s = W / 1280;
+  if (it.ring_uv) { ctx.strokeStyle = "#fb923c"; ctx.lineWidth = 1.5; box2(ctx, it.ring_uv, s); }
+  if (it.outer_contour && it.outer_contour.length) { ctx.setLineDash([5, 4]); ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 1.5; pathPoly(ctx, it.outer_contour, s); ctx.stroke(); ctx.setLineDash([]); }
+  if (it.contour) { ctx.strokeStyle = "#22d3ee"; ctx.lineWidth = 2; pathPoly(ctx, it.contour, s); ctx.stroke(); }
+  for (const c of it.tried || []) { const x = c.u * s, y = c.v * s; ctx.fillStyle = c.chosen ? "#22c55e" : "#f87171"; ctx.beginPath(); ctx.arc(x, y, 4, 0, 7); ctx.fill();
+    tag(ctx, fmt(c.score, 2), x + 7, y - 4, c.chosen ? "#86efac" : "#fecaca"); }
+  for (const p of it.points || []) { ctx.fillStyle = "#facc15"; ctx.fillRect(p[0] * s - 2.5, p[1] * s - 2.5, 5, 5); }
+  tag(ctx, it.ok === false ? "初始化失败：" + (it.msg || "") : `选中面积 ${it.area} px（必含区 ${it.pred_area} px，${it.prompt || ""}），${fmt(it.t, 2)} s`, 10, 22, it.ok === false ? "#fca5a5" : "#fff");
+}
+function renderInitTbl(o) {
+  const it = o.init; if (!it) { $("initTbl").innerHTML = ""; return; }
+  const tried = it.tried || [], legacy = tried.some(c => c.ratio !== undefined);   // 2026-11-13 之前的记录为面积比 / 距预测中心
+  const row = c => legacy
+    ? `<td>(${c.du}, ${c.dv})</td><td class="r">${c.area}</td><td class="r">${fmt(c.ratio, 2)}</td><td class="r">${c.dist} px</td><td class="r">${fmt(c.colour, 2)}</td><td class="r">${fmt(c.score, 2)}</td>`
+    : `<td>${c.prompt === "point" ? `点提示，偏移 (${c.du}, ${c.dv})` : esc(c.prompt)}</td><td class="r">${c.area}</td><td class="r">${fmt(c.cover, 2)}</td><td class="r">${fmt(c.inside, 2)}</td>
+       <td class="r">(${(c.shift || []).join(", ")}) px</td><td class="r">${fmt(c.colour, 2)}</td><td class="r">${fmt(c.score, 2)}</td>`;
+  $("initTbl").innerHTML = `<table class="tb"><tr>` + (legacy ? `<th>偏移</th><th class="r">面积</th><th class="r">面积比</th><th class="r">距预测中心</th><th class="r">颜色相似度</th><th class="r">得分</th>`
+    : `<th>提示</th><th class="r">面积 px</th><th class="r">覆盖必含区</th><th class="r">落在可能区内</th><th class="r">配准平移</th><th class="r">颜色相似度</th><th class="r">得分</th>`) + `</tr>` +
+    tried.map(c => `<tr${c.chosen ? ' style="font-weight:600;color:var(--okink)"' : ""}>${row(c)}</tr>`).join("") + `</table>
+    <div class="mute" style="font-size:12px;margin-top:6px">头部图像饱和度 ${fmt(it.head_sat, 0)}，${it.use_colour ? "使用" : "不使用"}颜色相似度；选中目标与头部预测相差 ${fmt(it.offset_px, 0)} px。</div>`;
+}
+
+// ============================================================================
+// 交互
+// ============================================================================
+$("runSel").onchange = e => { $("follow").checked = false; selectRun(e.target.value); };
+$("objSel").onchange = e => selectObj(e.target.value);
+function stepObj(d) { const D = S.D, i = D ? D.att.findIndex(a => a.key === S.obj) : -1; if (i < 0) return; const a = D.att[clamp(i + d, 0, D.att.length - 1)]; if (a.key !== S.obj) selectObj(a.key); }
+$("prevObj").onclick = () => stepObj(-1); $("nextObj").onclick = () => stepObj(1);
+$("playBtn").onclick = () => play(!S.playing);
+$("stepBack").onclick = () => stepFrame(-1); $("stepFwd").onclick = () => stepFrame(1);
+$("rateSeg").onclick = e => { const b = e.target.closest("button"); if (!b) return; S.rate = +b.dataset.r; for (const x of $("rateSeg").children) x.classList.toggle("on", x === b); };
+$("viewSeg").onclick = e => { const b = e.target.closest("button"); if (!b || !T3.centre) return; $("followTcp").checked = false; setView(b.dataset.v); schedule(); };
+$("zoomSeg").onclick = e => { const b = e.target.closest("button"); if (!b) return; T3.dist = clamp(T3.dist * +b.dataset.z, 0.1, 5); schedule(); };
+for (const id of ["ovMask", "ovEst", "ovCoarse", "ovGrip", "followTcp"]) $(id).onchange = () => schedule();
+$("taskTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; S.tab = b.dataset.tab; renderTab(); };
+$("tabBody").onclick = e => { const tr = e.target.closest("tr[data-k]"); if (tr && tr.dataset.k) selectObj(tr.dataset.k); };
+$("gantt").onclick = e => { const b = e.target.closest(".blk[data-k]"); if (b) selectObj(b.dataset.k); };
+$("gantt").onmousemove = e => { const b = e.target.closest(".blk"); tip(b ? ganttTip(b) : "", e); };
+$("gantt").onmouseleave = () => tip("");
+$("headCv").onclick = e => { const name = sceneHit(e); if (!name) return; const at = S.D.att.filter(a => a.name === name); if (at.length) selectObj(at[at.length - 1].key); };
+for (const id of ["phaseTbl", "events"]) $(id).onclick = e => { const tr = e.target.closest("tr[data-t]"); if (tr) { play(false); $("follow").checked = false; setT(+tr.dataset.t); } };
+$("themeBtn").onclick = () => {
+  const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = t; try { localStorage.setItem("viz.theme", t); } catch (e) {}
+  applyTheme();
+};
+function applyTheme() { readTokens(); $("themeBtn").textContent = document.documentElement.dataset.theme === "dark" ? "浅色" : "深色"; if (S.run) schedule(F_TASK); }
+bindScrub($("tlCv"));
+(function bind3d() {
+  const cv = $("threeCv"); let drag = null;
+  cv.addEventListener("pointerdown", e => { drag = {x:e.clientX, y:e.clientY, pan:e.shiftKey || e.button !== 0}; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointermove", e => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+    if (drag.pan) { const r = cv.getBoundingClientRect(), cm = camera3(r.width, r.height), k = T3.dist / cm.focal; $("followTcp").checked = false;
+      T3.target = V.add(T3.target, V.add(V.mul(cm.r, -dx * k), V.mul(cm.u, dy * k))); }
+    else { T3.az -= dx * 0.008; T3.el = clamp(T3.el + dy * 0.008, 0.02, 1.553); }
+    for (const b of $("viewSeg").children) b.classList.remove("on");
+    schedule();
+  });
+  const end = () => { drag = null; };
+  cv.addEventListener("pointerup", end); cv.addEventListener("pointercancel", end);
+  cv.addEventListener("wheel", e => {            // 普通滚轮留给页面滚动；触控板双指捏合会带 ctrlKey
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault(); T3.dist = clamp(T3.dist * Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), 0.1, 5); schedule();
+  }, {passive:false});
+  cv.addEventListener("dblclick", () => { $("followTcp").checked = false; setView("iso"); schedule(); });
+  cv.addEventListener("contextmenu", e => e.preventDefault());
+})();
+document.addEventListener("keydown", e => {
+  if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName) && e.target.type !== "checkbox") return;
+  if (e.key === "ArrowRight") { stepFrame(1); e.preventDefault(); }
+  else if (e.key === "ArrowLeft") { stepFrame(-1); e.preventDefault(); }
+  else if (e.key === " ") { play(!S.playing); e.preventDefault(); }
+  else if (e.key === "ArrowDown") { stepObj(1); e.preventDefault(); }
+  else if (e.key === "ArrowUp") { stepObj(-1); e.preventDefault(); }
+});
+new ResizeObserver(() => { if (S.run) schedule(F_TASK); }).observe(document.querySelector("main"));
+
+// ---------- 指令入口（预留） ----------
+async function initCommand() {
+  if (EX) { $("cmdBar").style.display = "none"; return; }
+  try { S.caps = await api("/api/capabilities"); } catch (e) { S.caps = {command:false}; }
+  const on = !!S.caps.command;
+  $("cmdInput").disabled = !on; $("cmdSend").disabled = !on;
+  if (on) $("cmdNote").textContent = "指令提交后由模型读图决策，再交给程序执行";
+}
+$("cmdBar").onsubmit = async e => {
+  e.preventDefault();
+  const text = $("cmdInput").value.trim(); if (!text || !S.caps.command) return;
+  $("cmdSend").disabled = true; $("cmdNote").textContent = "指令已提交，等待模型处理…";
+  try {
+    const r = await fetch("/api/command", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text})}), j = await r.json();
+    $("cmdNote").textContent = r.ok ? (j.message || "指令已接收") : ("指令未被接收：" + (j.error || r.status));
+  } catch (err) { $("cmdNote").textContent = "指令提交失败：" + err.message; }
+  $("cmdSend").disabled = false;
+};
+
+// ---------- 启动 ----------
+(async () => {
+  applyTheme();
+  if (EX) { $("follow").checked = false; $("follow").parentElement.style.display = "none"; $("exportBtn").style.display = "none"; }
+  initCommand();
+  try {
+    await loadRuns();
+    const h = new URLSearchParams(location.hash.slice(1)), want = h.get("run");
+    if (want && S.runs.some(r => r.id === want)) { $("follow").checked = false; await selectRun(want, h.get("obj")); }
+    else if (S.runs.length) await selectRun(S.runs[0].id);
+  } catch (e) { $("status").textContent = "加载失败：" + e.message; }
+  poll();
+})();
+</script>
+</body>
+</html>

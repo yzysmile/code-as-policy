@@ -1,0 +1,86 @@
+{
+ "id": "20261119_r2",
+ "title": "2026-11-19 20:29 托盘第二轮：两个眼镜盒指定放进格 0 / 格 4，托盘里已有 3 件（实机两件都规划失败；示教录像证明立起放入可行）",
+ "objects": {
+  "blue_case": {
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ]
+  },
+  "grey_case": {
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ]
+  },
+  "bottle_in_tray": {
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ],
+   "in_slot": 5
+  },
+  "tv_remote_in_tray": {
+   "shape": "box",
+   "size": [
+    0.048,
+    0.02,
+    0.2
+   ],
+   "in_slot": 3
+  },
+  "slim_remote_in_tray": {
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "in_slot": 2,
+   "lean_deg": 25.0
+  }
+ },
+ "actual": {
+  "completed": [],
+  "slots": {},
+  "notes": [
+   "blue_case：格 0 的 36 种组合都不通过（释放位 → 下放位经过 bottle_in_tray），改试格 5 也失败，耗时 55 s",
+   "grey_case：格 4 的释放位不可达，耗时 28 s",
+   "用户示教（drag1119）：两个眼镜盒立起放进格 0 / 格 4 均可行"
+  ],
+  "seconds": 96.8
+ },
+ "expect": {
+  "completed": [
+   "blue_case",
+   "grey_case"
+  ],
+  "slots": {
+   "blue_case": [
+    1
+   ],
+   "grey_case": [
+    4
+   ]
+  }
+ },
+ "known_defects": [
+  {
+   "check": "completed",
+   "object": "blue_case",
+   "reason": "实机同类：指定格 0 的立起放入在每件 40 s 的规划预算内找不到通过的组合（释放位的关节解贴近限位）；用户示教录像证明存在可行解"
+  },
+  {
+   "check": "completed",
+   "object": "grey_case",
+   "reason": "实机同类：指定格 4 的释放位 → 下放位与格 2 里的水瓶干涉，规划预算耗尽；用户示教录像证明存在可行解"
+  }
+ ]
+}

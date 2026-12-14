@@ -1,0 +1,8 @@
+{
+  "model": "deepseek-v4-1-flash-261017",
+  "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+  "api_key_env": "ARK_API_KEY",
+  "thinking": {
+    "type": "enabled"
+  }
+}

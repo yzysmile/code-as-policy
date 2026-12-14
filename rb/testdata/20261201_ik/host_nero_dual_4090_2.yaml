@@ -1,0 +1,95 @@
+# 4090 机 2（ssh new_4090，主机名 ubun，10.128.0.56）：双臂 Nero + 三台 Nori 2D 相机。相机序列号取自该机数采配置
+# ~/yp_ws/src/robot-collect/packages/robot-collect/configs/nero_dual_4090_new.yaml；Python 环境为 conda nero。
+# 该机 robot-collect 的 SDK 较旧，运行时用 PYTHONPATH=$HOME/yp_ws/src/pyAgxArm_d90e234:src 优先加载新版 SDK
+#   用法：robot = robot_utils.create_robot("configs/nero_dual_4090_2.yaml")
+
+settings:                      # 全部可选；以下为默认值，括号内为单位
+  state_max_age: 0.5           # 机械臂状态的最大允许时延 (s)：当前时刻与数据时间戳之差超过该值即视为过期数据（stale）
+  image_max_age: 1.0           # 图像的最大允许时延 (s)，判定方式同上；对应旧配置 frame_timeout_s
+  motion_timeout: 30.0         # wait=True 等待到位的最长时间 (s)
+  joint_tolerance: 0.01        # 到位判据：j1~j7 绝对偏差 (rad)
+  # home_joints:               # 初始位置 (8,)，夹爪为归一化开合度；缺省使用内置默认值
+  #   left:  [0.0, -1.047197551, 0.0, 1.745329252, 0.0, 0.0, 1.047197551, 0.1]
+  #   right: [0.0, -1.047197551, 0.0, 1.745329252, 0.0, 0.0, 1.047197551, 0.1]
+  # 2026-11-30 改回 rb 上统一定义的 home（rb:~/yp_ws/src/robot_utils/configs/nero_dual_4090_1.yaml：2026-11-11 取左臂手动摆放后
+  # 静止时读取的 j1~j7 (rad)，左右臂取值相同；夹爪沿用默认 0.1）。2026-11-26 ~ 11-30 曾用 mhy 标定时的固定 home
+  # （mhy_recalib_2026-11-24_fixed_home，左右不同），见 nero_dual_4090_2.yaml.bak_20261130
+  home_joints:
+    left:  [0.004241, -0.732009, -0.001588, 1.801913, -0.02878, 0.001885, 1.258016, 0.1]
+    right: [0.004241, -0.732009, -0.001588, 1.801913, -0.02878, 0.001885, 1.258016, 0.1]
+
+arms:                          # 固件版本在 connect() 时读取，两臂可不同
+  left:
+    type: nero
+    can:                       # CAN 通道；bitrate 固定为 1 Mbit/s，不可配置
+      channel: can_left
+      auto_setup: true         # CAN 接口未就绪（不存在 / 未 UP / BUS-OFF / bitrate 不符）时执行 command 自动启用
+      command: [setup_can]     # 需要特权时须配置免密 sudo
+      timeout_s: 90
+    # firmware_profile: auto     # 缺省 auto；读不到固件时可显式指定 SDK 档位，如 v121
+    ik: pinocchio_clik           # move_p 逆解：缺省 sdk（官方）；可选 tsinghua_1dqp、"模块路径:类名"，见 README「自定义 IK」
+  right:
+    type: nero
+    can:
+      channel: can_right
+      auto_setup: true
+      command: [setup_can]
+      timeout_s: 90
+    ik: pinocchio_clik
+
+# 本机 ubun / 4090-2 的双臂互避与碰撞配置（2026-11-26 取自 ~/mhy_ws/robot_utils 的同名配置）。right_base 来自本机生产标定
+# (/home/ubuntu/xty/hardware_interface/calibration.json，T_leftbase_rightbase)。y=0.4976 m 与两臂底座相距约 50 cm 一致。
+# 顶部相机支架在两臂中央、高 50 cm（截面尺寸未实测），暂不写入 obstacles；如需避开支架，
+# 必须先用本机几何实测截面与位置，不得复用另一台 rb 机器的坐标。
+collision:
+  arm_margin: 0.04             # 两臂之间，m；robot_utils 默认，覆盖名义运动学与实际 1~3 cm 差异
+  obstacle_margin: 0.06        # 臂与立柱 / 相机外壳 / 另一臂底座之间，m；与 rb 相同（2026-11-13 rb 右臂撞立柱后由 0.03 提高）
+  path_step: 0.05              # 关节空间路径采样步长，rad
+  trajectory: per_joint        # 按 Nero 控制器实际行为建模，避免直线检查漏掉立柱碰撞
+  right_base:
+    xyz: [0.0029375, 0.4976358, 0.0049179]
+    rpy: [0.0025654, -0.0144076, -0.1250519]
+  obstacles:
+    # 2026-11-26 补入（11-26 右臂 / 左臂撞到顶部相机立柱后）。位置由 robot_calib 会话 new_4090_20261126_203854 的 T_base_head（光心）
+    # 与桌面平面推算：立柱中心在光心水平位置沿光轴反方向 3.6 cm，立柱顶 = 光心下方 3 cm，立柱底 = 桌面；外壳中心在光心沿光轴反方向
+    # 2.5 cm、上方 2 mm。截面与外壳尺寸沿用 rb 现场实测（2026-11-11，同款立柱与相机外壳）：立柱沿光轴 2 cm × 横向 4 cm，
+    # 外壳 8.1 × 4.5 × 7.44 cm。该推算关系在 rb 的标定（version 20261106_194826）上回算与 nero_dual_4090_1.yaml 相差 < 0.5 mm。
+    # 本机光心距桌面 52.1 cm（rb 为 44.7 cm），立柱高度为 49.1 cm。重新标定头部外参后须同步更新。
+    head_pillar: {box: [0.02, 0.04, 0.4914], xyz: [0.0126, 0.2471, 0.2218], rpy: [0.0, 0.0, -3.1252]}
+    head_camera: {box: [0.081, 0.045, 0.0744], xyz: [0.0071, 0.2429, 0.4998], rpy: [0.0, 0.0, -3.1252]}
+  tool_attachments:            # link7（控制器法兰）坐标系，两臂相同；方向取自标定 handeye_urdf（相机在 link7 −y 侧）；与 rb 同款腕部相机支架
+    wrist_camera_bracket: {box: [0.06, 0.075, 0.04], xyz: [0.056, -0.0375, -0.0235]}
+
+cameras:
+  head:                        # 数采配置中的 top 相机
+    type: nori
+    serial_number: "2026080504"
+    # connect_retries: 3         # 连接失败后的重试次数（默认 3）；retry_interval_s 默认 1 s
+    pixel_format: mjpg         # 像素格式：mjpg | yuyv；相机须支持该格式与 width × height @ fps 的组合
+    width: 1280
+    height: 960
+    fps: 30              # 2026-11-27：与 VLA 训练数据（30 fps）一致；原为 20
+    # library_path: /path/to/libNori_Xvision_Std.so   # 可选；缺省使用仓库内 thrid_party/nori_xvision（按架构选择），相对路径按仓库根目录解析
+  left_wrist:
+    type: nori
+    serial_number: "2026082401"
+    pixel_format: mjpg
+    width: 1280
+    height: 960
+    fps: 30              # 2026-11-27：与 VLA 训练数据（30 fps）一致；原为 20
+  right_wrist:
+    type: nori
+    serial_number: "2026082402"
+    pixel_format: mjpg
+    width: 1280
+    height: 960
+    fps: 30              # 2026-11-27：与 VLA 训练数据（30 fps）一致；原为 20
+
+preview:                       # 局域网网页（相机预览 + 急停按钮）：connect() 后访问 http://<主机 IP>:7090/（或 robot.preview_url）
+  enabled: true                # 随 connect() 自动启动；也可 robot.start_preview() / stop_preview()
+  host: 0.0.0.0                # 无鉴权；页面可触发急停与复位，仅限局域网
+  port: 7090
+  max_width: 640               # 按原始长宽比缩放（1280×960 → 640×480）；0 表示不缩放
+  max_fps: 15                  # 每路推流帧率上限
+  jpeg_quality: 75
+  max_clients: 8               # 同时推流连接上限（每个页面占 3 个）

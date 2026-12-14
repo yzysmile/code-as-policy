@@ -1,0 +1,129 @@
+"""VLA 激活期间的周期 Agent 图像监测。单线程保证最多一个请求在途，VLA 运动不被推理阻塞。
+
+观测由 rb_server 发布：do 带 vla_observe=true 时（VLA 在 rb_server 进程内运行），最新观测写到 <ping 返回的 out>/vla/*_obs/latest.json，
+字段与 yzy 副本 vla/observation.py 的相同（seq、wall_s、elapsed_s、prompt、state、images、chunks、started、runtime_event，images 为
+同目录下的图像文件名）。Agent 判定 stop / done 时向 rb_server 发送 vla_stop。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+
+import generate_plan as gp
+
+
+class VlaAgentMonitor:
+    def __init__(self, agent, transport, root: Path, interval_s: float, log):
+        if interval_s <= 0:
+            raise ValueError("VLA Agent 监测间隔必须大于 0")
+        self.agent = agent
+        self.transport = transport
+        self.root = Path(root)
+        self.interval_s = float(interval_s)
+        self.log = log
+        self.calls = 0
+        self.triggered = False
+        self.completed = False
+        self.start_wall = None
+        self._closing = threading.Event()
+        self._seen = set()
+        self._thread = None
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self.start_wall = time.time()
+        self.log("vla_monitor_start", root=str(self.root), interval_s=self.interval_s)
+        self._thread = threading.Thread(target=self._run, name="sail-vla-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._closing.set()
+        if self._thread is not None:
+            self._thread.join()
+        self.log("vla_monitor_stop", calls=self.calls, triggered=self.triggered, completed=self.completed)
+
+    def _latest(self):
+        candidates = []
+        for path in self.root.glob("*_obs/latest.json"):
+            try:
+                candidates.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        for _, path in sorted(candidates, reverse=True):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            key = (str(path), int(manifest.get("seq", 0)))
+            if key in self._seen:
+                continue
+            if self.start_wall is not None and float(manifest.get("wall_s", 0.0)) < self.start_wall:
+                self._seen.add(key)
+                continue
+            return path, manifest, key
+        return None
+
+    def _messages(self, path: Path, manifest: dict) -> list:
+        payload = {"skill_goal": manifest.get("prompt"), "robot_state": manifest.get("state"),
+                   "elapsed_s": manifest.get("elapsed_s"), "runtime_event": manifest.get("runtime_event"),
+                   "chunks": manifest.get("chunks"), "started": manifest.get("started")}
+        content = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]
+        for name, filename in (manifest.get("images") or {}).items():
+            content.append({"type": "text", "text": name})
+            content.append({"type": "image_url", "image_url": {"url": gp.image_url(path.parent / filename), "detail": "high"}})
+        return [{"role": "system", "content": "你是 VLA 外部语义监测器。只输出 {action, params, reason}；action 只能是 continue、stop 或 done。"
+                                             "任务正常且尚未完成时 continue；越来越偏离技能目标或出现需要接管的异常时 stop；"
+                                             "已经满足技能目标时 done，done 会停止 VLA 并把该技能记为完成。图像有观测与推理延迟，不确定时不要 done。"},
+                {"role": "user", "content": content}]
+
+    def process(self, path: Path, manifest: dict) -> None:
+        self.calls += 1
+        t0 = time.time()
+        try:
+            action, meta = self.agent.decide(self._messages(path, manifest))
+        except Exception as exc:  # 单次监测失败不改变 VLA 运行；记录后等待下一个周期
+            self.log("vla_monitor_error", error=str(exc), seconds=round(time.time() - t0, 3))
+            return
+        self.log("vla_monitor_call", action=action, seconds=round(time.time() - t0, 3), **meta)
+        if self._closing.is_set():
+            self.log("vla_monitor_discard_after_stop", action=action)
+            return
+        kind = action.get("action")
+        if kind in ("stop", "done"):
+            try:
+                result = self.transport({"cmd": "vla_stop"})
+            except Exception as exc:  # noqa: BLE001
+                # rb_server 拒绝 vla_stop（指令不存在、VLA 已结束等）：按“没有停止 VLA”处理并记录，不让监测线程因异常退出；
+                # Agent 的判定（done 记为完成、stop 进入恢复）照常生效。不改用硬件急停
+                self.log("vla_monitor_error", error=f"vla_stop 失败：{exc}")
+                result = {"vla_stopped": False, "error": str(exc)}
+            self.triggered = bool((result or {}).get("vla_stopped"))
+            self.completed = kind == "done"
+            reason = action.get("reason") or (action.get("params") or {}).get("reason")
+            self.log("vla_monitor_complete" if self.completed else "vla_monitor_takeover", reason=reason, result=result)
+            self._closing.set()
+        elif kind != "continue":
+            self.log("vla_monitor_error", error=f"未知监测动作 {kind!r}")
+
+    def _run(self) -> None:
+        next_at = time.monotonic()
+        while not self._closing.is_set():
+            latest = self._latest()
+            if latest is None:
+                self._closing.wait(0.05)
+                continue
+            now = time.monotonic()
+            if now < next_at:
+                self._closing.wait(min(0.05, next_at - now))
+                continue
+            path, manifest, key = latest
+            self._seen.add(key)
+            started = time.monotonic()
+            self.process(path, manifest)
+            next_at = max(next_at + self.interval_s, started + self.interval_s)
+            if time.monotonic() > next_at:
+                next_at = time.monotonic()

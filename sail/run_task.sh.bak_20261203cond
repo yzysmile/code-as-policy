@@ -1,0 +1,707 @@
+#!/usr/bin/env bash
+# SAILOR 实验一键运行（条件 a / b / d / e）：自然语言指令 → 安全检查 → 启动 / 复用 rb_server → 两臂回 home → 拍摄三路图像
+# → VLM 生成 plan → 只规划（核对）→ 确认后真机执行。在机械臂上位机上运行；调度代码在本目录（sail/），执行层在同级的 rb/。
+# 按主机名区分 Python、robot_utils 与标定（与 rb/start_server.sh 相同：主机名 ubun 为 new_4090，其余按 rb），环境变量可覆盖。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"      # sail/
+ROOT="$(dirname "$HERE")"
+RB="$ROOT/rb"
+RU="${RU:-$HOME/yp_ws/src/robot_utils}"                       # 与 rb/start_server.sh 的缺省一致
+if [[ "$(hostname)" == "ubun" ]]; then
+  HOST_TAG=new_4090
+  PY="${PY:-$HOME/miniconda3/envs/nero/bin/python}"
+  PY_PATH="$RU/src:$RU/thrid_party/pyAgxArm"
+  CALIB_DEFAULT="$ROOT/calib/calibration_robot_calib_20261126.yaml"   # start_server.sh 在本机缺省传入的 --calib
+else
+  HOST_TAG=rb
+  PY="${PY:-$HOME/nero_calib/.venv/bin/python}"
+  PY_PATH="$RU/src"
+  CALIB_DEFAULT=""                                            # rb_server.py 的缺省（grasp_geom.DEFAULT_CALIB），检查 Python 后读取
+fi
+CALIB_ENV="${CALIB:-}"                                        # 显式给出时传给 start_server.sh 的 --calib，并据此核对已运行的 rb_server
+KEY_TOML="${ARK_BACKUP_TOML:-$HOME/yp_ws/ark_backup.toml}"
+SAM_SOCK="${SAM_SOCK:-/tmp/llm_grasp_sam.sock}"
+RB_SOCK="/tmp/llm_grasp.sock"                                 # rb/rb_server.py 的 SOCK
+SERVER_LOG="$ROOT/logs/server_stdout.log"                     # start_server.sh 的输出（rb/../logs）
+
+MAX_SPEED="0.2"      # rb_server 速度上限（空载段：接近、回 home、后撤）
+SCENE_CHANGE="0.012" # 执行前重新拍摄：头部图像（320×240、模糊后）灰度差超过 30 的像素比例超过该值时重新生成 plan（rescene）
+SCENE_BLOB="350"     # 同上：最大连通变化区域（320×240 中的像素数）不小于该值时也重新生成 plan
+SCENE_EDGE="40"      # 同上：图像左右两侧各该宽度（320×240 中的像素数）内的变化不计（桌面之外，站在机器人旁边的人进出画面）
+SPEED="0.2"          # sail 速度（带载段：搬运、下放）
+CONDITION=""
+YES=0
+PLAN_ONLY=0
+RESTART=0
+LAYOUT_ID=""
+MODEL=""
+ALLOW_VLA=0          # 0 = 实验一（a/b/d/e 不使用 VLA，缺省）；1 = 实验二（--vla，允许纸巾 / 平板走 VLA）
+VLA_MONITOR=0        # 0 = V0（无周期 Agent 监测），1 = V1（定频监测）；仅 --vla 时有效
+VLA_INTERVAL="5"
+MAX_CALLS=""
+AGENT_SCOPE=""
+DIRECT_STEPS=""
+DIRECT_BUDGET=""
+AGENT_TIMEOUT=""      # 单次 Agent 请求的读超时 s；空 = sail.py 的缺省（300）
+INSTRUCTION=""
+PLAN_FILE=""         # --plan：复用已有 plan，跳过 VLM 生成
+
+usage() {
+  cat <<HELP
+用法：
+  $0 <a|b|d|e> [选项] "<自然语言指令>"
+
+实验条件（必填，第一个参数；定义见 SAILOR 实验文档“Code Policy feedback 到 Agent 机制设计实验”）：
+  a   只规划一次、仅内部恢复：保留固定规则的换臂、抓取方式切换、重试与重排序；执行中不调用 Agent，
+      最终失败的物体跳过
+  b   内部恢复优先 + 带类型失败（SAILOR）：内部恢复与 a 相同；初次执行把桌面上的物体都处理完后仍有物体没有放入时，
+      Agent 只介入一次：依据全部物体的状态、各件的失败类型与结构化细节、容器占用与三路图像，整体重新规划剩余物体
+      （replan_all：顺序、目标格、立起与否、感知与抓取提示，或 give_up）；程序按新计划每件再抓一次（不重试、不换臂），
+      再失败即为任务失败。--agent-scope item 恢复此前的逐件介入（每件 --max-calls-per-item 次，缺省 2）
+  d   全程直控：Agent 独立完成，无执行器、无初始 plan（不调用 VLM 生成 plan），不使用任何感知或抓取代码；每一步只给
+      三路图像、两臂关节角与夹爪状态，以及标定文件、TCP 偏移、Nero / 夹爪 URDF、robot_utils 的碰撞模型，物体位置与抓取位姿
+      由 Agent 自行计算，通过 robot_utils 的接口（plan_p / plan_l / move_p / move_l / move_j / set_gripper，法兰位姿与关节角）
+      以及以 TCP 为对象的 move_tcp / move_rel / gripper 直接控制（逆解、限位、避障在 robot_utils，速度与工作空间等安全防线在
+      控制器侧）；工具结果与报错反馈给 Agent（报错不含服务名与仓库名），急停类错误立即终止。每一步另给已用时间、最近几步的
+      理由与 Agent 自己写的 notes；缺省不限时（最多 --direct-max-steps 步）。思考内容另存在 exec/agent_io/
+  e   首次失败即由 Agent 介入（代替 b 中 Code 的内部重试）：关闭固定规则的内部恢复，某件物体第一次出现可恢复的带类型失败即停下，
+      交给 Agent 决策一次（动作表不含直控），按其动作再执行一次，再失败即该件失败；其余物体照常继续。每件物体只介入一次；
+      严重安全错误仍立即中止
+  VLM 规划与 b、d、e 的 Agent 使用 sail/agent_config.json 的模型与网关（模型 ID 见该文件）；Agent 的模型可用 --model 覆盖。
+
+流程：
+  1. 安全检查：数采程序（robot_collect / nero_sdk_bridge）未运行；can_left / can_right 上没有主臂或其他控制端的控制帧
+  2. 检查 SAM 分割服务；启动或复用 rb_server（标定按主机：new_4090 为 calib/calibration_robot_calib_20261126.yaml，
+     rb 为 rb_server 的缺省；速度上限 --max-speed）
+  3. 两臂空载逐臂回 home（速度上限 --max-speed，先左后右，打印到位前后的关节差），再拍摄头部与两路腕部图像
+  4. 按 sail/agent_config.json 调用 VLM 生成 plan（key 取环境变量，未设置时读 \$ARK_BACKUP_TOML 的 [ark].api_key，
+     只写入本进程环境，不打印）；同时提供最近一次真机执行结束时的托盘登记（12 小时以内，模型据此填写已在格里的物体的
+     inside_slot）；plan 含 VLA 任务时检查 VLA 模型服务（只在 new_4090 上可用）
+  5. sail.py 只规划，打印分配的机械臂、格位与警告（条件 d 没有初始规划，跳过）
+  6. 再次检查 CAN 总线，确认后执行（sail.py --condition <条件> --execute），实时打印调度事件与 rb_server 日志
+
+选项：
+  -y, --yes                  跳过执行前的确认提示（仍做安全检查）；提示处输入 y / yes / 是（全角、大小写均可）确认
+  --plan-only                只做到第 5 步，不执行抓放（第 3 步仍会让两臂回 home）
+  --plan FILE                复用已有的 plan.json（例如上次取消执行的 plan），跳过第 4 步的 VLM 生成；
+                             此时不再给出自然语言指令。桌面布置须与生成该 plan 时一致
+  --layout-id ID             布局编号，写入 plan 的耗时记录与事件日志（实验记录用）
+  --vla                      实验二：允许纸巾 / 平板交给 VLA（操作模型；只在 new_4090 上可用）。缺省为实验一：不使用 VLA，
+                             全部几何抓放，plan 中出现 VLA 任务即拒绝，Agent 也不能选择 VLA 技能（sail.py --no-allow-vla）
+  --v1                       VLA 任务启用 Agent 定频监测（实验二 V1，须同时给 --vla）；缺省为 V0（不做周期监测）
+  --vla-monitor-interval-s S V1 的监测间隔（缺省 $VLA_INTERVAL s）
+  --model ID                 b / d / e 的 Agent 模型（缺省取 sail/agent_config.json；VLM 规划始终用该文件的模型）
+  --max-calls-per-item N     每件物体的 Agent 调用上限（缺省取 sail.py：e 为 1，b 的 --agent-scope item 为 2）
+  --agent-scope batch|item   条件 b 的 Agent 介入方式：batch（缺省）整体重新规划一次；item 逐件介入（旧方式）
+  --direct-max-steps N       d 的最大步数（缺省取 sail.py：30）
+  --direct-time-budget-s S   d 的时间预算 s（缺省不限时，只受 --direct-max-steps 限制）
+  --agent-timeout S          单次 Agent 请求的读超时（缺省取 sail.py：300 s；思考模式下直控的响应可超过 1 分钟）
+  --speed V                  带载段速度比例（缺省 ${SPEED}），不得大于 --max-speed
+  --max-speed V              rb_server 速度上限（缺省 ${MAX_SPEED}）；仅在本脚本启动 rb_server 时生效
+  --restart-server           rb_server 已在运行但标定或速度上限与要求不一致时，停止后按要求重启
+  -h, --help                 显示本帮助
+
+环境变量（均可不设）：
+  PY                Python 解释器（缺省 new_4090：conda 环境 nero；rb：~/nero_calib/.venv）
+  RU                robot_utils 目录（缺省 ~/yp_ws/src/robot_utils）
+  CALIB             rb_server 的标定文件（缺省 new_4090：<仓库>/calib/calibration_robot_calib_20261126.yaml；rb：rb_server 的缺省）。
+                    给出时启动 rb_server 传 --calib，并按它核对已运行的 rb_server
+  ARK_BACKUP_TOML   key 备份文件（缺省 ~/yp_ws/ark_backup.toml，读取 [ark].api_key）；agent_config 的 api_key_env 已设置时不读取
+  SAM_SOCK          SAM 分割服务的 unix socket（缺省 /tmp/llm_grasp_sam.sock；rb_server 固定使用 rb/segment.py 的 SOCK，改动时两者须一致）
+
+示例：
+  $0 a "把瓶子放到收纳盒"
+  $0 b --layout-id L1 "整理桌面"
+  $0 d --layout-id L1 "整理桌面"
+  $0 e --layout-id L1 "整理桌面"
+  $0 b --vla "把纸巾包放进收纳盒"                                # 实验二 V0（new_4090）
+  $0 b --vla --v1 --vla-monitor-interval-s 2 "把纸巾包放进收纳盒" # 实验二 V1（new_4090）
+  $0 a --plan-only "把遥控器放进托盘"
+  $0 a --plan logs/20261130_173530/task_20261130_173636_a/plan.json
+
+产物：rb_server 输出目录下的 task_<时间>_<条件>/（plan.json、plan.timing.json、plan_only.json、exec.json，
+      plan_only/ 与 exec/ 中为 sail 的事件日志 JSONL、各次 do 的 plan 与 result）。交给模型的输入与模型的最终输出：
+      生成 plan 为 plan.request.json / plan.response.txt，执行中各次 Agent 调用为 exec/agent_io/<调用>_request.json /
+      <调用>_response.txt（图像只记原图路径与发送尺寸）
+HELP
+}
+
+die() { echo "[$(date +%H:%M:%S)] 错误：$*" >&2; exit 1; }
+step() { echo; echo "== $(date +%H:%M:%S) $* =="; }
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -y|--yes) YES=1; shift ;;
+    --plan-only) PLAN_ONLY=1; shift ;;
+    --plan) PLAN_FILE="${2:?--plan 需要 plan.json 路径}"; shift 2 ;;
+    --layout-id) LAYOUT_ID="${2:?--layout-id 需要编号}"; shift 2 ;;
+    --vla) ALLOW_VLA=1; shift ;;
+    --v1) VLA_MONITOR=1; shift ;;
+    --vla-monitor-interval-s) VLA_INTERVAL="${2:?需要秒数}"; shift 2 ;;
+    --model) MODEL="${2:?--model 需要模型 ID}"; shift 2 ;;
+    --max-calls-per-item) MAX_CALLS="${2:?需要次数}"; shift 2 ;;
+    --agent-scope) AGENT_SCOPE="${2:?需要 batch 或 item}"; shift 2 ;;
+    --direct-max-steps) DIRECT_STEPS="${2:?需要步数}"; shift 2 ;;
+    --direct-time-budget-s) DIRECT_BUDGET="${2:?需要秒数}"; shift 2 ;;
+    --agent-timeout) AGENT_TIMEOUT="${2:?需要秒数}"; shift 2 ;;
+    --speed) SPEED="${2:?--speed 需要数值}"; shift 2 ;;
+    --max-speed) MAX_SPEED="${2:?--max-speed 需要数值}"; shift 2 ;;
+    --restart-server) RESTART=1; shift ;;
+    --) shift; INSTRUCTION="${INSTRUCTION:+$INSTRUCTION }$*"; break ;;
+    -*) die "未知选项 $1（见 --help）" ;;
+    *)
+      if [[ -z "$CONDITION" && -z "$INSTRUCTION" && "$1" =~ ^[abde]$ ]]; then CONDITION="$1"
+      else INSTRUCTION="${INSTRUCTION:+$INSTRUCTION }$1"; fi
+      shift ;;
+  esac
+done
+[[ -n "$CONDITION" ]] || { usage; echo; die "第一个参数须为实验条件 a|b|d|e"; }
+[[ -x "$PY" ]] || die "找不到 Python：${PY}（主机 ${HOST_TAG}；可用环境变量 PY 指定）"
+if [[ -n "$PLAN_FILE" ]]; then
+  PLAN_FILE="$(realpath "$PLAN_FILE" 2>/dev/null || true)"
+  [[ -f "$PLAN_FILE" ]] || die "找不到 --plan 指定的文件"
+  [[ -n "$INSTRUCTION" ]] && die "--plan 与自然语言指令不能同时给出（指令取自 plan）"
+  INSTRUCTION="$("$PY" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("instruction", ""))' "$PLAN_FILE")"
+fi
+[[ -n "$INSTRUCTION" ]] || { usage; echo; die "缺少自然语言指令"; }
+[[ "$VLA_MONITOR" == 0 || "$ALLOW_VLA" == 1 ]] || die "--v1 是实验二的 VLA 监测设置，须同时给出 --vla"
+[[ "$ALLOW_VLA" == 0 || "$HOST_TAG" == new_4090 ]] || die "--vla：VLA 任务只能在 new_4090 上执行（本机按 $HOST_TAG 处理）"
+"$PY" -c "import sys; s,m=float(sys.argv[1]),float(sys.argv[2]); sys.exit(0 if 0<s<=m<=1 else 1)" "$SPEED" "$MAX_SPEED" \
+  || die "要求 0 < --speed($SPEED) ≤ --max-speed($MAX_SPEED) ≤ 1"
+[[ -d "$RU/src/robot_utils" ]] || die "找不到 robot_utils：$RU"
+[[ -d "$RB" && -f "$RB/rb_server.py" ]] || die "找不到执行层目录 $RB"
+export PYTHONPATH="$PY_PATH"
+cd "$RB"                 # rbctl.py、start_server.sh 在 rb/；sail.py、generate_plan.py 以绝对路径调用（自行把 rb/ 加入 sys.path）
+CALIB_WANT="${CALIB_ENV:-$CALIB_DEFAULT}"
+if [[ -z "$CALIB_WANT" ]]; then
+  CALIB_WANT="$("$PY" -c 'import grasp_geom as gg; print(gg.DEFAULT_CALIB)')" || die "无法读取 rb_server 的缺省标定（grasp_geom.DEFAULT_CALIB）"
+fi
+
+# sail.py 的公共参数（只规划与执行共用）
+SAIL_ARGS=(--condition "$CONDITION" --speed "$SPEED")
+[[ -n "$LAYOUT_ID" ]] && SAIL_ARGS+=(--layout-id "$LAYOUT_ID")
+[[ -n "$MODEL" ]] && SAIL_ARGS+=(--model "$MODEL")
+[[ -n "$MAX_CALLS" ]] && SAIL_ARGS+=(--max-calls-per-item "$MAX_CALLS")
+[[ -n "$AGENT_SCOPE" ]] && SAIL_ARGS+=(--agent-scope "$AGENT_SCOPE")
+[[ -n "$DIRECT_STEPS" ]] && SAIL_ARGS+=(--direct-max-steps "$DIRECT_STEPS")
+[[ -n "$DIRECT_BUDGET" ]] && SAIL_ARGS+=(--direct-time-budget-s "$DIRECT_BUDGET")
+[[ -n "$AGENT_TIMEOUT" ]] && SAIL_ARGS+=(--agent-timeout "$AGENT_TIMEOUT")
+[[ "$ALLOW_VLA" == 1 ]] || SAIL_ARGS+=(--no-allow-vla)   # 实验一：Agent 的恢复动作也不能选 VLA 技能（operation_skill）
+if [[ "$VLA_MONITOR" == 1 ]]; then
+  SAIL_ARGS+=(--vla-monitor --vla-monitor-interval-s "$VLA_INTERVAL")
+else
+  SAIL_ARGS+=(--no-vla-monitor)
+fi
+case "$CONDITION" in
+  a) COND_DESC="a：只规划一次、仅内部恢复，不调用 Agent" ;;
+  b) COND_DESC="b：内部恢复优先 + 终止失败交给 Agent（SAILOR）" ;;
+  d) COND_DESC="d：全程由 Agent 直接控制" ;;
+  e) COND_DESC="e：首次带类型失败即调用 Agent" ;;
+esac
+if [[ "$ALLOW_VLA" == 1 ]]; then
+  VLA_DESC="实验二：允许 VLA，监测 $([[ "$VLA_MONITOR" == 1 ]] && echo "V1（间隔 ${VLA_INTERVAL} s）" || echo V0)"
+else
+  VLA_DESC="实验一：不使用 VLA（全部几何抓放）"
+fi
+echo "实验条件 ${COND_DESC}；$VLA_DESC${LAYOUT_ID:+；布局 $LAYOUT_ID}；主机 $HOST_TAG"
+
+# ---------- 安全检查 ----------
+can_control_frames() {   # 1 s 内该通道上的 Nero 控制帧数量（主臂 / 其他控制端；本机 SDK 发出的帧不回环，不计入）
+  timeout 1 candump -n 5000 "$1" 2>/dev/null | awk '{print $2}' | grep -cE '^(151|155|156|157|159|170|15[A-F]|160)$' || true
+}
+safety_check() {
+  command -v candump >/dev/null || die "未安装 candump（can-utils）"
+  if pgrep -af "robot_collect|nero_sdk_bridge" | grep -v pgrep >/dev/null; then
+    pgrep -af "robot_collect|nero_sdk_bridge" | grep -v pgrep >&2
+    die "数采程序仍在运行，占用机械臂与相机；请先停止数采"
+  fi
+  local c n
+  for c in can_left can_right; do
+    ip link show "$c" 2>/dev/null | grep -q "state UP\|,UP" || die "$c 未启用"
+    n="$(can_control_frames "$c")"
+    [[ "$n" == "0" ]] || die "$c 上 1 s 内有 $n 帧控制帧：主臂或其他控制端在线，请先给主臂断电"
+  done
+  echo "安全检查通过：无数采进程，两路 CAN 上无其他控制端"
+}
+
+ping_json() { "$PY" rbctl.py ping 2>/dev/null; }
+
+server_matches() {       # 已运行的 rb_server：标定、速度上限与要求一致
+  ping_json | "$PY" -c '
+import json, os, sys
+d = json.load(sys.stdin)
+if not d.get("ok"):
+    sys.exit(1)
+d = d["data"]
+want_calib, want_max = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+calib = os.path.realpath(d.get("calib", ""))
+mx = float(d.get("limits", {}).get("max_speed", -1))
+bad = []
+if calib != want_calib:
+    bad.append(f"标定 {calib}（要求 {want_calib}）")
+if abs(mx - want_max) > 1e-9:
+    bad.append(f"速度上限 {mx}（要求 {want_max}）")
+print("；".join(bad))
+sys.exit(2 if bad else 0)' "$CALIB_WANT" "$MAX_SPEED"
+}
+
+server_pid() {           # 从 rb/ 启动的 rb_server 进程号（start_server.sh 在 rb/ 中启动）
+  local p
+  for p in $(pgrep -f "python[0-9.]* rb_server\.py" || true); do   # 只匹配 python 进程，避免匹配到命令行含该字样的 shell
+    [[ "$(readlink "/proc/$p/cwd" 2>/dev/null)" == "$RB" ]] && grep -qa "rb_server.py" "/proc/$p/cmdline" && echo "$p"
+  done
+}
+
+ensure_server() {
+  local why pid
+  local start_args=(--max-speed "$MAX_SPEED")
+  [[ -n "$CALIB_ENV" ]] && start_args+=(--calib "$CALIB_ENV")
+  if [[ -S "$RB_SOCK" ]] && ping_json >/dev/null; then
+    pid="$(server_pid | head -n 1)"
+    [[ -n "$pid" ]] || die "rb_server 正在运行，但不是从 $RB 启动的；请先停止该进程"
+    if why="$(server_matches)"; then
+      echo "复用已运行的 rb_server（pid ${pid}）"
+      return
+    fi
+    [[ "$RESTART" == 1 ]] || die "已运行的 rb_server 与要求不一致：${why}；加 --restart-server 重启（停止时只断开连接，不移动、不失能）"
+    echo "停止 rb_server（pid ${pid}）：$why"
+    kill -TERM "$pid"
+    for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+    kill -0 "$pid" 2>/dev/null && die "rb_server（pid ${pid}）未能停止"
+  fi
+  PY="$PY" RU="$RU" ./start_server.sh "${start_args[@]}"
+  for _ in $(seq 1 60); do
+    [[ -S "$RB_SOCK" ]] && ping_json >/dev/null && break
+    sleep 1
+  done
+  ping_json >/dev/null || { tail -n 20 "$SERVER_LOG" >&2; die "rb_server 启动失败，见 $SERVER_LOG"; }
+  why="$(server_matches)" || die "rb_server 已启动但配置不符：$why"
+  echo "rb_server 已启动：只连接并使能，未运动"
+}
+
+agent_config() {         # 读取 sail/agent_config.json 的一项（不含 key）
+  "$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import generate_plan as gp; print(gp.load_agent_config(gp.DEFAULT_AGENT_CONFIG)[sys.argv[2]])' \
+    "$HERE" "$1"
+}
+
+load_key() {             # VLM 规划与 b/d/e 的 Agent 共用 agent_config.json 的 api_key_env；key 只进入本进程环境，不打印、不写文件
+  local env_name key
+  env_name="$(agent_config api_key_env)" || die "无法读取 $HERE/agent_config.json"
+  if [[ -z "${!env_name:-}" ]]; then
+    [[ -f "$KEY_TOML" ]] || die "环境变量 $env_name 未设置，且找不到 $KEY_TOML"
+    key="$("$PY" -c '
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:          # Python < 3.11
+    import tomli as tomllib
+print(tomllib.load(open(sys.argv[1], "rb"))["ark"]["api_key"])' "$KEY_TOML" 2>/dev/null)" \
+      || die "无法从 $KEY_TOML 读取 [ark].api_key（需 Python ≥ 3.11 或 tomli）；也可直接设置环境变量 $env_name"
+    [[ -n "$key" ]] || die "$KEY_TOML 的 [ark].api_key 为空"
+    export "$env_name=$key"
+    unset key
+  fi
+}
+
+# ---------- 流程 ----------
+step "1/6 安全检查"
+safety_check
+
+step "2/6 分割服务与 rb_server"
+[[ -S "$SAM_SOCK" ]] && pgrep -f "segment.py serve" >/dev/null \
+  || die "SAM 分割服务未运行（${SAM_SOCK}）；请先启动分割服务（rb/start_segment.sh）"
+echo "SAM 分割服务在线"
+ensure_server
+ping_json | "$PY" -c 'import json,sys; d=json.load(sys.stdin)["data"]; print("标定：", d.get("calib"), "（", d.get("calib_version"), "）；速度上限：", d["limits"]["max_speed"])'
+
+step "3/6 两臂回 home 后拍摄三路图像"
+log "两臂空载回 home（速度上限 ${MAX_SPEED}，先左后右；请确认两臂均未夹持物体）"
+"$PY" rbctl.py home | "$PY" -c '
+import json, math, sys
+d = json.load(sys.stdin)
+if not d.get("ok"):
+    sys.exit("查询 home 失败：" + str(d.get("error")))
+g = d["data"]["max_dq_rad"]
+print("  当前与 home 的最大关节差：左臂 %.1f°，右臂 %.1f°" % (math.degrees(g["left"]), math.degrees(g["right"])))' \
+  || die "查询两臂与 home 的关节差失败"
+for arm in left right; do
+  arm_cn="$([[ "$arm" == left ]] && echo 左臂 || echo 右臂)"
+  log "${arm_cn}开始回 home"
+  "$PY" rbctl.py home arms="\"$arm\"" execute=true | "$PY" -c '
+import json, math, sys
+d = json.load(sys.stdin)
+arm = sys.argv[1]
+if not d.get("ok"):
+    sys.exit("回 home 失败：" + str(d.get("error")))
+r = d["data"]
+print("  已到位：用时 %.2f s；到位前最大关节差 %.1f°，到位后 %.2f°"
+      % (float(r.get("seconds") or 0), math.degrees(r["max_dq_rad_before"][arm]), math.degrees(r["max_dq_rad_after"][arm])))' "$arm" \
+    || die "${arm_cn}未能回到 home，不拍摄"
+done
+log "拍摄三路图像"
+SNAP="$("$PY" rbctl.py snap)"
+read -r HEAD LW RW < <(echo "$SNAP" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+if not d.get("ok"):
+    sys.exit("snap 失败：" + str(d.get("error")))
+f = d["data"]["files"]
+print(f["head"]["raw"], f["left_wrist"]["raw"], f["right_wrist"]["raw"])')
+[[ -n "${HEAD:-}" && -n "${RW:-}" ]] || die "未取得三路图像：$SNAP"
+OUT="$(dirname "$(dirname "$HEAD")")"
+TRIAL="t$(date +%Y%m%d_%H%M%S)_$CONDITION"
+RUN="$OUT/task_${TRIAL#t}"
+mkdir -p "$RUN"
+echo "  头部：$HEAD"
+echo "  左腕：$LW"
+echo "  右腕：$RW"
+log "产物目录：${RUN}（trial_id ${TRIAL}）"
+
+load_key                 # b / d / e 的 Agent 同样需要 key
+gen_plan() {          # 第 4 步：生成 / 复用 plan 并检查任务（执行前重新拍摄发现现场变化时再调用一次，见 rescene）
+if [[ "$CONDITION" == "d" ]]; then
+  # 实验文档条件 d：全程直控，无执行器、无初始 plan；plan.json 只记录指令
+  step "4/6 条件 d：无初始 plan，跳过 VLM 生成"
+  [[ -z "$PLAN_FILE" ]] || log "条件 d 不使用 --plan 指定的 plan"
+  "$PY" -c 'import json, sys; json.dump({"instruction": sys.argv[1], "objects": [], "tasks": []}, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=2)' \
+    "$INSTRUCTION" "$RUN/plan.json"
+  log "已写入只含指令的 $RUN/plan.json"
+elif [[ -n "$PLAN_FILE" ]]; then
+  step "4/6 复用已有 plan：$INSTRUCTION"
+  cp "$PLAN_FILE" "$RUN/plan.json"
+  echo "来源：${PLAN_FILE}（已复制到 $RUN/plan.json；未调用 VLM）"
+else
+  step "4/6 VLM 生成 plan：$INSTRUCTION"
+  GP_ARGS=(--head "$HEAD" --left-wrist "$LW" --right-wrist "$RW" --instruction "$INSTRUCTION"
+           --output "$RUN/plan.json" --trial-id "$TRIAL" --seg-sock "$SAM_SOCK"
+           --last-run-from "$(dirname "$OUT")")     # 上一次真机执行结束时的托盘登记：模型据此填写已在格里的物体的 inside_slot
+  [[ -n "$LAYOUT_ID" ]] && GP_ARGS+=(--layout-id "$LAYOUT_ID")
+  [[ "$ALLOW_VLA" == 1 ]] || GP_ARGS+=(--no-vla)
+  log "请求 VLM（$(agent_config model)），通常需要 2~4 分钟"
+  "$PY" "$HERE/generate_plan.py" "${GP_ARGS[@]}" || die "plan 生成失败（见上方输出）"
+  log "plan 已生成"
+fi
+if [[ "$CONDITION" != "d" ]]; then
+read -r NTASKS NVLA < <("$PY" - "$RUN/plan.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1], encoding="utf-8"))
+tasks = p.get("tasks", [])
+print("物体：", file=sys.stderr)
+for o in p.get("objects", []):
+    extra = "，".join(f"{k}={o[k]}" for k in ("model", "inside", "inside_slot", "round", "soft", "approach") if k in o)
+    print(f"  - {o.get('name')}：point {o.get('point')}，高 {o.get('height_cm')} cm{('，' + extra) if extra else ''}", file=sys.stderr)
+print("任务：", file=sys.stderr)
+for t in tasks:
+    print("  - " + json.dumps(t, ensure_ascii=False), file=sys.stderr)
+for u in p.get("unable", []):
+    print("  无法执行：" + json.dumps(u, ensure_ascii=False), file=sys.stderr)
+print(len(tasks), sum(1 for t in tasks if t.get("vla")))
+PY
+)
+[[ "${NTASKS:-0}" -gt 0 ]] || { echo "plan 中没有可执行的任务，结束"; exit 0; }
+[[ "${NVLA:-0}" == 0 || "$ALLOW_VLA" == 1 ]] \
+  || die "plan 含 $NVLA 个 VLA 任务，但本次为实验一（不使用 VLA）；重新生成 plan，或实验二加 --vla"
+if [[ "${NVLA:-0}" -gt 0 ]]; then        # VLA 在 rb_server 内执行（rb/vla_exec.py），需要 VLA 模型服务（vla/start_model.sh）
+  VLA_CFG="$ROOT/vla/vla_config.yml"
+  VLA_PORT="$(sed -n 's/^port:[[:space:]]*\([0-9]*\).*/\1/p' "$VLA_CFG")"
+  [[ -n "$VLA_PORT" ]] || die "无法从 $VLA_CFG 读取 VLA 模型服务的端口"
+  (exec 3<>"/dev/tcp/127.0.0.1/$VLA_PORT") 2>/dev/null \
+    || die "plan 含 $NVLA 个 VLA 任务，但 VLA 模型服务（端口 ${VLA_PORT}）不可连接；请先运行 $ROOT/vla/start_model.sh（加载约 1~2 分钟）"
+  echo "plan 含 $NVLA 个 VLA 任务；VLA 模型服务在线（端口 ${VLA_PORT}）"
+fi
+fi                       # 条件 d 无初始 plan，不做任务检查
+}
+
+check_plan() {        # 第 5 步：只规划核对
+step "5/6 只规划（不运动）"
+if [[ "$CONDITION" == "d" ]]; then
+  echo "条件 d 全程由 Agent 直接控制，没有初始规划，跳过本步"
+else
+  "$PY" "$HERE/sail.py" --plan "$RUN/plan.json" "${SAIL_ARGS[@]}" \
+    --out "$RUN/plan_only" --trial-id "${TRIAL}_plan" > "$RUN/plan_only.json" \
+    || { cat "$RUN/plan_only.json" >&2; die "只规划失败"; }
+  "$PY" - "$RUN/plan_only.json" <<'PY' || die "规划未通过，不执行"
+import json, sys
+
+def show_run(r):          # 几何抓放的规划结果（pickplace.run）；返回该段有无错误
+    print("  顺序：", r.get("order"), "；机械臂：", json.dumps(r.get("arms"), ensure_ascii=False))
+    for name, s in (r.get("slots") or {}).items():
+        print(f"  格位：{name} → {s.get('id')}（{s.get('mode')}{'，试探性' if s.get('tentative') else ''}）")
+    for name, pr in (r.get("place_rules") or {}).items():
+        up = {True: "必须立起", False: "不得立起"}.get(pr.get("upright"), "不限")
+        print(f"  放置约束：{name} → 允许 {pr.get('slots') or '不限'}，{up}（{pr.get('source')}）")
+    for k in ("skipped", "unable"):
+        if r.get(k):
+            print(f"  {k}：", json.dumps(r[k], ensure_ascii=False))
+    for w in r.get("warnings") or []:
+        print("  警告：", w)
+    for h in r.get("holds") or []:
+        print("  须先处理（holds）：", h)
+    if r.get("error"):
+        print("  错误：", r["error"])
+    return not r.get("error")
+
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if d.get("ok") is False:
+    sys.exit("规划失败：" + str(d.get("error")))
+i = d.get("initial") or {}
+ok = bool(i.get("accepted"))
+if not ok:                # 执行前被拒绝：rb_server 的返回值带 stage、errors 与 failed（<stage>_rejected）
+    print(f"plan 被拒绝（{i.get('stage')}）：")
+    for e in i.get("errors") or []:
+        print("  -", e)
+if "segments" in i:       # 含 VLA 任务时按段规划（vla.do）
+    for s in i["segments"]:
+        if s.get("kind") == "vla":
+            t, r = s.get("task") or {}, s.get("result") or {}
+            print(f"VLA 段：{t.get('pick')} → VLA 任务 {t.get('vla')}")
+            if isinstance(r, dict) and r.get("error"):
+                print("  错误：", r["error"]); ok = False
+        else:
+            print("几何抓放段：", [t.get("pick") for t in s.get("tasks", [])])
+            ok = show_run(s.get("result") or {}) and ok
+    st = i.get("stopped")
+    if st:
+        ok = False
+        print(f"规划中止（{st.get('stage')}）：")
+        for e in st.get("errors") or [st.get("why")]:
+            print("  -", e)
+        print("  未规划的任务：", st.get("remaining"))
+    if i.get("error"):
+        ok = False
+        print("错误：", i["error"])
+elif ok:
+    ok = show_run(i) and ok
+if not ok:
+    sys.exit("规划未通过")
+PY
+fi
+}
+
+gen_plan
+check_plan
+
+if [[ "$PLAN_ONLY" == 1 ]]; then
+  echo; echo "--plan-only：未执行。plan：$RUN/plan.json"
+  exit 0
+fi
+
+step "6/6 执行（${COND_DESC}）"
+safety_check
+if [[ "$YES" != 1 ]]; then
+  [[ -t 0 ]] || die "标准输入不是终端，无法交互确认；确认现场安全后加 -y 运行"
+  # 清空前几步（VLM 生成约 2~4 分钟）期间误按的按键：否则缓冲中的回车会被当作空输入，不等输入就取消
+  while read -r -t 0.1 -n 10000 _ 2>/dev/null; do :; done
+  if ! read -r -p "确认现场有人看护、急停可用，开始执行？[y/N] " ans; then
+    echo; die "读取确认输入失败（EOF）；未执行。plan：$RUN/plan.json"
+  fi
+  # 规范化：去掉回车符与首尾空白、全角字母转半角、转小写（中文输入法全角 ｙ、粘贴带 \r 的 y 都按 y 处理）
+  ans_norm="$("$PY" -c 'import sys, unicodedata; print(unicodedata.normalize("NFKC", sys.argv[1]).strip().lower())' "$ans")"
+  case "$ans_norm" in
+    y|yes|是) ;;
+    *) echo "已取消，未执行（收到 $(printf %q "$ans")，字节：$(printf %s "$ans" | od -An -tx1 | tr -s " ")）。plan：$RUN/plan.json"
+       exit 0 ;;
+  esac
+fi
+# 执行前重新拍摄：与生成 plan 时的头部图像比较，现场有明显变化（有人在摆放物体、物体被移动或新放上）时用新图像重新生成 plan 并核对。
+# 2026-12-01 21:07 new_4090：拍 plan 图像时操作员的手还在摆放水瓶，细长遥控器被纸巾包挡住而没有进入 plan，3.5 分钟后按旧 plan 执行
+rescene() {
+  [[ "$CONDITION" != "d" && -z "$PLAN_FILE" ]] || return 0
+  log "执行前重新拍摄，核对现场与生成 plan 时是否一致"
+  local snap2 h2 l2 r2 change
+  snap2="$("$PY" rbctl.py snap)"
+  read -r h2 l2 r2 < <(echo "$snap2" | "$PY" -c '
+import json, sys
+d = json.load(sys.stdin)
+if not d.get("ok"):
+    sys.exit("snap 失败：" + str(d.get("error")))
+f = d["data"]["files"]
+print(f["head"]["raw"], f["left_wrist"]["raw"], f["right_wrist"]["raw"])') || { log "重新拍摄失败，按原 plan 执行"; return 0; }
+  change="$("$PY" - "$HEAD" "$h2" "$SCENE_EDGE" <<'PY'
+import sys
+import cv2
+import numpy as np
+a, b = (cv2.imread(p, cv2.IMREAD_GRAYSCALE) for p in sys.argv[1:3])
+if a is None or b is None or a.shape != b.shape:
+    print("1.0 1000000")
+    sys.exit(0)
+a, b = (cv2.GaussianBlur(cv2.resize(x, (320, 240), interpolation=cv2.INTER_AREA), (5, 5), 0).astype(np.int16) for x in (a, b))
+m = cv2.morphologyEx((np.abs(a - b) > 30).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+# 左右两侧 SCENE_EDGE 宽的竖条不计：2026-12-02 new_4090 三次误判（16:54 / 16:58 / 17:22 的 b，桌上物体未动）的变化都在图像左边缘、
+# 桌面之外（宽 ≤ 31 px，比例 0.0121 / 0.0123 / 0.0082、区域 856 / 945 / 618 px），竖条内清零后三次均为 0。只清零竖条、不丢弃接触边缘的
+# 整个连通区域：12-01 纸巾包被放进托盘时，它原位置的变化与边缘处的机械臂连成一片，整块丢弃会漏判
+e = int(sys.argv[3])
+if e > 0:
+    m[:, :e] = 0
+    m[:, -e:] = 0
+n, _, st, _ = cv2.connectedComponentsWithStats(m)
+big = int(st[1:, cv2.CC_STAT_AREA].max()) if n > 1 else 0
+# 判据：变化像素比例超过 SCENE_CHANGE，或最大连通变化区域不小于 SCENE_BLOB 像素（单件小物体出现 / 移动）。输出“比例 区域”，
+# 超过时比例按 1 输出。2026-12-01 new_4090 的 37 张头部快照（会话 20261201_204300）：场景未变时比例 ≤ 0.0044、最大区域 ≤ 158 px；有变化时
+# 比例 ≥ 0.012 或区域 ≥ 396 px。2026-12-01 22:30 会话的 38 张快照（37 组相邻对，多数在执行中）：原判据判为有变化的 20 组，左右清零后 16 组
+# 仍判为有变化（含 s032→s033 遥控器放进托盘）；不再判为有变化的 4 组变化都只在左右边缘（桌外的人 3 组、机械臂 1 组）。边缘变化宽于 40 px
+# 时仍会误判（s028→s029 约 60 px）。2026-12-02 阈值由 0.01 / 300 px 提高到 0.012 / 350 px：左右清零后两个会话中场景未变时 ≤ 0.0023 / 136 px，
+# 有变化而数值最小的两组 0.0123 / 396 px（20:43 s015→s016）与 0.0087 / 388 px（22:30 s010→s011）仍判为有变化；再提高（0.015 或 400 px）会漏判这两组
+ratio = float(m.mean())
+print(f"{ratio:.4f} {big}")
+PY
+)" || change="1.0 1000000"
+  read -r ratio blob <<< "$change"
+  echo "  头部图像变化（左右两侧各 ${SCENE_EDGE} px 不计）：像素比例 ${ratio}（阈值 ${SCENE_CHANGE}），最大连通变化区域 ${blob:-0} px（阈值 ${SCENE_BLOB}）"
+  if "$PY" -c 'import sys; sys.exit(0 if float(sys.argv[1]) > float(sys.argv[2]) or int(sys.argv[3]) >= int(sys.argv[4]) else 1)' \
+      "$ratio" "$SCENE_CHANGE" "${blob:-1000000}" "$SCENE_BLOB"; then
+    log "现场与生成 plan 时不同，用新图像重新生成 plan（原 plan 保存为 plan_before_rescene.json）"
+    cp "$RUN/plan.json" "$RUN/plan_before_rescene.json"
+    for f in request.json response.txt; do      # 原 plan 的模型输入与输出（重新生成时 generate_plan 覆盖）
+      if [[ -f "$RUN/plan.$f" ]]; then cp "$RUN/plan.$f" "$RUN/plan_before_rescene.$f"; fi
+    done
+    HEAD="$h2"; LW="$l2"; RW="$r2"
+    gen_plan
+    check_plan
+  else
+    log "现场与生成 plan 时一致"
+  fi
+}
+rescene
+log "开始执行：sail.py --condition $CONDITION --speed $SPEED --execute；下面实时打印调度事件与 rb_server 日志（[rb] 前缀）"
+# 执行期间实时打印：sail 事件日志（Code 执行与返回、Agent 决策、重新介入、直控每一步）与 rb_server 日志的新增行
+cat > "$RUN/.follow.py" <<'PY'
+import datetime, json, os, sys, time
+
+ev_path, srv_path = sys.argv[1], sys.argv[2]
+
+
+def ts(t=None):
+    return datetime.datetime.fromtimestamp(t or time.time()).strftime("%H:%M:%S")
+
+
+def short(x, n=200):
+    s = x if isinstance(x, str) else json.dumps(x, ensure_ascii=False, default=str)
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def fmt(e):
+    k, n = e.get("event"), e.get("name")
+    if k == "run_start":
+        return f"开始调度（条件 {e.get('condition')}，Agent 模型 {e.get('agent_model')}）"
+    if k == "code_request":
+        tasks = [t.get("pick") for t in (e.get("plan") or {}).get("tasks") or []]
+        return f"Code 执行 {e.get('execution_id')}：任务 {tasks}（恢复方式 {e.get('recovery_mode')}）"
+    if k == "code_result":
+        fails = [f"{f.get('name')}（{f.get('failure_type') or f.get('kind')}）：{short(f.get('error'), 120)}" for f in e.get("failed") or []]
+        head = "被拒绝（未运动）" if e.get("accepted") is False else "返回"
+        return f"Code {head} {e.get('execution_id')}：完成 {e.get('completed')}；失败 {fails or '无'}"
+    if k == "observation":
+        return f"拍摄观测 {e.get('snap_id')}（供 Agent 决策）"
+    if k == "agent_action":
+        a = e.get("action") or {}
+        return f"Agent 决策（{n}，用时 {e.get('seconds')} s）：{a.get('action')} {short(a.get('params'), 160)}；理由：{short(a.get('reason'), 160)}"
+    if k == "agent_unavailable":
+        return f"Agent 不可用：{e.get('error')}"
+    # Agent 请求过程：发出请求、等待中的进度（流式响应，每 30 s 一行）、连接失败重试、输出无法解析
+    if k == "agent_request":
+        how = ("要求模型重新输出" if e.get("reparse") else
+               f"第 {e.get('attempt')} 次连接" if (e.get("attempt") or 1) > 1 else "发出请求")
+        return f"Agent {how}{'（流式）' if e.get('stream') else ''}，等待模型响应"
+    if k == "agent_progress":
+        return f"  模型响应中：已用 {e.get('elapsed_s')} s，思考 {e.get('reasoning_chars')} 字，输出 {e.get('content_chars')} 字"
+    if k == "agent_retry":
+        return f"Agent 连接失败（第 {e.get('attempt')} 次）：{e.get('error')}；重新连接"
+    if k == "agent_unparsable":
+        return f"模型输出无法解析（已用 {e.get('elapsed_s')} s）：{e.get('error')}\n    原输出：{e.get('output')}"
+    if k == "recovery_action_result":
+        err = e.get("error") or (e.get("failure") or {}).get("error")
+        return f"恢复动作结果（{n}）：{e.get('action')} {'成功' if e.get('ok') else '未成功：' + short(err, 160)}"
+    if k == "recovery_reintervene":
+        return f"Agent 重新介入（{n}）：已用 {e.get('calls')}/{e.get('max_calls')} 次，上一动作未成功（{e.get('failure_type')}），再次请求 Agent"
+    if k == "recovery_end":
+        return f"恢复结束（{n}）：{'成功' if e.get('ok') else '未成功：' + short(e.get('reason'), 160)}"
+    # 直控（条件 d）的动作、理由、notes、工具结果与报错完整打印，不截断
+    if k == "direct_action":
+        a = e.get("action") or {}
+        think = f"，思考 {e['reasoning_chars']} 字（{e.get('reasoning_file')}）" if e.get("reasoning_chars") else ""
+        s = (f"直控第 {e.get('step')} 步（模型决策 {e.get('seconds')} s{think}）：{a.get('action')} {short(a.get('params'), 10 ** 9)}"
+             f"\n    理由：{a.get('reason')}")
+        if a.get("notes") is not None:
+            s += f"\n    notes：{short(a.get('notes'), 10 ** 9)}"
+        return s
+    if k == "direct_tool_result":
+        if "agent_result" in e:          # 条件 d：打印 Agent 实际收到的内容（日志 result 字段另有控制器的完整返回）
+            return f"直控第 {e.get('step')} 步工具结果（Agent 收到）：{short(e.get('agent_result'), 10 ** 9)}"
+        return f"直控第 {e.get('step')} 步工具结果：{short(e.get('result'), 160)}"
+    if k == "direct_tool_error":
+        return f"直控第 {e.get('step')} 步工具报错（已反馈给 Agent）：{e.get('error')}"
+    if k == "direct_reference_files":
+        return f"直控参考文件：{', '.join(e.get('files') or [])}（全文：{e.get('saved')}）"
+    if k in ("direct_safety_stop", "safety_stop"):
+        return f"安全停止：{short(e.get('error'), 200)}"
+    skip = ("plan", "t", "event", "event_id", "trial_id", "layout_id", "condition", "state", "files", "item_id", "object_name")
+    return f"{k}：{short({x: v for x, v in e.items() if x not in skip}, 200)}"
+
+
+ev_f = None
+srv_f = open(srv_path, encoding="utf-8", errors="replace") if os.path.exists(srv_path) else None
+if srv_f:
+    srv_f.seek(0, os.SEEK_END)
+while True:
+    if ev_f is None and os.path.exists(ev_path):
+        ev_f = open(ev_path, encoding="utf-8")
+    busy = False
+    if ev_f:
+        for line in iter(ev_f.readline, ""):
+            busy = True
+            try:
+                e = json.loads(line)
+                print(f"[{ts(e.get('t'))}] {fmt(e)}", flush=True)
+            except Exception:  # noqa: BLE001  半行等：跳过
+                pass
+    if srv_f:
+        for line in iter(srv_f.readline, ""):
+            busy = True
+            if "Created a socket" in line or not line.strip():
+                continue
+            parts = line.rstrip().split(" ", 2)
+            msg = parts[2] if len(parts) == 3 else line.rstrip()
+            print(f"  [rb {parts[1][:8] if len(parts) > 1 else ''}] {short(msg, 260)}", flush=True)
+    if not busy:
+        time.sleep(0.3)
+PY
+"$PY" -u "$RUN/.follow.py" "$RUN/exec/$TRIAL.jsonl" "$SERVER_LOG" &
+FOLLOW_PID=$!
+set +e
+"$PY" "$HERE/sail.py" --plan "$RUN/plan.json" "${SAIL_ARGS[@]}" --execute \
+  --out "$RUN/exec" --trial-id "$TRIAL" > "$RUN/exec.json"
+RC=$?
+set -e
+sleep 1                  # 让实时打印读完最后几行
+kill "$FOLLOW_PID" 2>/dev/null || true
+wait "$FOLLOW_PID" 2>/dev/null || true
+log "执行结束（sail 退出码 ${RC}）"
+"$PY" - "$RUN/exec.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"无法读取执行结果：{exc}")
+if d.get("ok") is False:
+    sys.exit("执行出错：" + str(d.get("error")))
+print("完成：", d.get("completed"))
+print("剩余：", d.get("remaining"))
+for f in d.get("failed") or []:
+    if isinstance(f, dict):
+        print(f"失败：{f.get('name')}（{f.get('arm')}）：{f.get('error')}")
+    else:
+        print("失败：", f)
+if d.get("direct") is not None:          # 条件 d：全程直控的结果
+    dr = d["direct"]
+    print("直控：", "完成" if dr.get("ok") else f"未完成（{dr.get('error') or ('Agent 放弃' if dr.get('gave_up') else '')}）",
+          f"；共 {len(dr.get('steps') or [])} 步；用时 {dr.get('elapsed_s')} s，其中模型决策 {dr.get('decide_s')} s")
+print("Agent 调用：", json.dumps(d.get("agent_calls"), ensure_ascii=False),
+      "；VLA 周期监测调用：", d.get("vla_monitor_calls"), "；VLA 结束判定调用：", d.get("vla_final_calls"))
+print("事件日志：", d.get("log"))
+PY
+echo "产物目录：$RUN"
+exit "$RC"

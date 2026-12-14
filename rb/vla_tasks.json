@@ -1,0 +1,47 @@
+{
+ "_note": "VLA 任务登记表（rb/vla.py、task_plan.py 读取）。plan 中带 \"vla\": <任务 id> 的任务交给 VLA 完成：rb_server 把两臂移到 VLA home，由本服务内的 rb/vla_exec.py 经 robot_utils 采集观测、请求模型服务并原样下发动作，结束后回 home 并核对。prompt 必须与训练时的任务文本一致（平板、纸巾 2026-11-26 用户给出；充电宝 2026-12-03 用户给出，模型同日换为 1201）。height_above_rim_cm：放入后物体顶端高出该格沿口（最高处）的范围，后续任务按它登记障碍物；平板 2026-12-04 实测：VLA 把它斜靠在 7 号格内，顶端高出托盘后侧面板 72 mm，上限取 8 cm（此前按尺寸估计为 15 cm，后续物体的搬运高度被抬到 42 cm、放置规划不通过）；充电宝的数值按尺寸估计，待实测。充电宝的格：用户 2026-12-03 认为 1~4 号格都可以、实际由训练数据决定，登记为 2 号（1~4 号中开口较大、原语分配时排在最后）；实机观察 VLA 的实际放法后再调整。 monitor_scene 与各任务的 monitor：Agent 周期监测的场景与过程说明（sail/vla_monitor.py 写入 system 消息）；2026-12-03 18:31 监测把红色撮箕认作“红色气泡膜盒”、把夹爪的橙色板件认作铲子，没有及时判定铲取失败，因此补充。三个技能的正常过程按 2026-12-04 用户说明（充电宝的与当日实机录像一致）。 fallback：实验二（--vla）中该技能失败或因 VLA 已停用而未调用时的自动回退（sail.SailRunner._run_phased，2026-12-03 用户确定）：\"code\" 为去掉 vla、交给程序抓取一次（目标格由程序重新分配，与实验一相同），null 为不回退、记为失败且不进入 Agent 恢复。纸巾包、充电宝在实验一中由程序抓取完成；平板只能由 VLA 完成（实验一写入 unable）。 retries：VLA 结束后物体仍在原处时的重试次数；2026-12-03 起都为 0（用户要求：调用过一次 VLA 后失败就不再调用；实验二中任一 VLA 失败后，其余 VLA 任务也不再调用）。 text：该物体的英文分割短语（按顺序尝试），VLA 先行之后的目标格核对（rb/vla.verify_in_slot，run_task.sh --vla -y 自动登记前）按它在头部图像中分割物体；没有 text 的任务无法核对、-y 时不自动登记。",
+ "vla_dir": "../vla",
+ "config": "vla_config.yml",
+ "monitor_scene": "画面：head 为头部相机，从机器人上方俯视桌面，画面左侧是左臂；left_wrist、right_wrist 为两臂腕部相机。收纳盒（storage box）是白色外框、黄绿色内格的 7 格托盘。铲子（spatula）是红色撮箕，内衬透明气泡膜。右夹爪上的橙色板件、左夹爪上的蓝色零件是夹爪自身的部件，不是铲子，也不是要搬运的物体。桌面上还有其他物体（水瓶、遥控器、眼镜盒等），按目标物体的外观辨认，不要把外观相近的其他物体当作目标物体。",
+ "_disabled_note": "停用的 VLA 任务（相当于注释掉；rb/vla.py、task_plan.py 只读取 tasks）：2026-12-04 用户要求纸巾包不再使用 VLA，原 tissue 条目原样移到 _disabled_tasks，纸巾包改由程序抓取（tray7 放置规则仍优先 5 号格）。恢复时把条目移回 tasks，并恢复 sail/plan_prompt_vlm.md 规则 8 与 docs/plan_prompt.md 规则 6a 中的 tissue。",
+ "_disabled_tasks": {
+  "tissue": {
+   "prompt": "Put this pack of tissues into the storage box.",
+   "object": "纸巾包：VLA 把纸巾包放进 tray7 左侧的大格（5 号）",
+   "text": ["tissue pack", "pack of tissues"],
+   "monitor": "纸巾包是蓝白色、印橙色花朵的软包装（约 13 × 9.5 × 5 cm）。正常过程（2026-12-04 用户说明）：不用铲子。一条臂的夹爪夹起纸巾包，交给另一条臂的夹爪，后者把纸巾包放进收纳盒的大格；最后两臂回位。交接时纸巾包短时由两只夹爪同时夹着，属于正常过程。",
+   "dest_model": "tray7",
+   "slot": 5,
+   "height_above_rim_cm": [0, 3],
+   "timeout_s": 150,
+   "retries": 0,
+   "fallback": "code"
+  }
+ },
+ "tasks": {
+  "tablet": {
+   "prompt": "The tablet needs to be put away; place it into the storage box.",
+   "object": "平板电脑：VLA 用铲子把平板铲起，竖着放进 tray7 最上方的窄长条格（7 号）；铲子由 VLA 拿起并放回",
+   "text": ["tablet", "black tablet"],
+   "monitor": "平板电脑是黑色扁平长方体，开始时平放在桌面上。正常过程（2026-12-04 用户说明：与充电宝类似）：一条臂夹起铲子，把平板铲进铲子并把铲子抬起来；另一条臂的夹爪从铲子里夹起平板，竖着放进收纳盒最上方的窄长条格，同时空铲子被放回桌面；最后两臂回位。夹爪夹起平板之后铲子是空的、被放回桌面，属于正常过程，不是取物失败。",
+   "dest_model": "tray7",
+   "slot": 7,
+   "height_above_rim_cm": [3, 8],
+   "timeout_s": 180,
+   "retries": 0,
+   "fallback": null
+  },
+  "power_bank": {
+   "prompt": "Use the spatula to put the power bank into the storage box.",
+   "object": "充电宝：VLA 用铲子把充电宝放进 tray7 右下方的 2 号格；铲子由 VLA 拿起并放回",
+   "text": ["power bank", "silver power bank"],
+   "monitor": "充电宝是银灰色扁平长方体（约 14.5 × 7.3 × 1.5 cm），表面有一个红色小标志，开始时平放在桌面上。正常过程（2026-12-04 用户说明，与当日实机录像一致）：右臂夹起铲子，把铲口贴到充电宝旁；左臂把充电宝推进铲子；右臂把铲子抬起来；左夹爪从铲子里夹起充电宝；左臂夹着充电宝把它放进收纳盒，同时右臂把空铲子放回桌面；最后两臂回位。右臂抬起铲子时充电宝应在铲子里；左夹爪夹起充电宝之后铲子是空的、被放回桌面，属于正常过程，不是取物失败。",
+   "dest_model": "tray7",
+   "slot": 2,
+   "height_above_rim_cm": [0, 5],
+   "timeout_s": 180,
+   "retries": 0,
+   "fallback": "code"
+  }
+ }
+}

@@ -1,0 +1,253 @@
+{
+ "_source": "2026-11-19 09:50 实机任务记录（托盘 tray7，左臂，木块）：/tmp/claude-501/run_1119.json 的 objects.block（info 中的格与障碍物、result 中的估计与抓取姿态、slot / release_pose / lower_rejected 事件）。坐标为左臂基座系 m。",
+ "arm": "left",
+ "run_id": "20261118_230307__095041_do",
+ "object": {
+  "name": "block",
+  "size_m": [
+   0.066,
+   0.029,
+   0.025
+  ],
+  "plan_height_cm": [
+   1.5,
+   3.5
+  ],
+  "plan_slot": 3
+ },
+ "estimate": {
+  "centre": [
+   -0.32939,
+   -0.25874,
+   -0.01261
+  ],
+  "axis": [
+   0.71672,
+   -0.69736,
+   -0.00206
+  ],
+  "length": 0.06627,
+  "width": 0.0293,
+  "height": 0.025,
+  "height_top": 0.025,
+  "height_upper": 0.0357
+ },
+ "final_rect_centre": [
+  -0.33616,
+  -0.25259,
+  -0.0126
+ ],
+ "pose_key": [
+  -15.0,
+  3.96249
+ ],
+ "grasp_height": 0.00759,
+ "slot_box": {
+  "id": 6,
+  "shape": "rect",
+  "centre": [
+   -0.47152,
+   0.28785,
+   -0.01062
+  ],
+  "axis": [
+   -0.03839,
+   0.99926,
+   0.00383
+  ],
+  "length": 0.1585,
+  "width": 0.0485,
+  "rim_h": 0.1198,
+  "rim_lo": 0.1125,
+  "floor_h": 0.0038,
+  "occupied": false
+ },
+ "obstacles": [
+  {
+   "name": "bottle",
+   "h_up": 0.205,
+   "soft": false,
+   "foot": [
+    -0.39116,
+    -0.00377,
+    -0.01168
+   ],
+   "radius": 0.038,
+   "axis": [
+    0.82514,
+    0.56493,
+    0.00291
+   ],
+   "length": 0.076,
+   "width": 0.066
+  },
+  {
+   "name": "felt_case",
+   "h_up": 0.055,
+   "soft": false,
+   "foot": [
+    -0.42181,
+    -0.15448,
+    -0.01229
+   ],
+   "radius": 0.07578,
+   "axis": [
+    0.6402,
+    -0.76821,
+    -0.00241
+   ],
+   "length": 0.15157,
+   "width": 0.06121
+  },
+  {
+   "name": "small_remote",
+   "h_up": 0.035,
+   "soft": false,
+   "foot": [
+    -0.33041,
+    -0.07229,
+    -0.01189
+   ],
+   "radius": 0.05918,
+   "axis": [
+    0.98776,
+    -0.15601,
+    0.00027
+   ],
+   "length": 0.11835,
+   "width": 0.0287
+  },
+  {
+   "name": "blue_case",
+   "h_up": 0.055,
+   "soft": false,
+   "foot": [
+    -0.46235,
+    0.52179,
+    -0.00971
+   ],
+   "radius": 0.04739,
+   "axis": [
+    -0.39974,
+    -0.91662,
+    -0.0039
+   ],
+   "length": 0.09478,
+   "width": 0.04391
+  },
+  {
+   "name": "tv_remote",
+   "h_up": 0.04,
+   "soft": false,
+   "foot": [
+    -0.35051,
+    0.59451,
+    -0.00933
+   ],
+   "radius": 0.10104,
+   "axis": [
+    -0.99856,
+    -0.05359,
+    -0.00109
+   ],
+   "length": 0.20209,
+   "width": 0.0468
+  },
+  {
+   "name": "gray_case",
+   "h_up": 0.06,
+   "soft": false,
+   "foot": [
+    -0.38194,
+    0.70276,
+    -0.00894
+   ],
+   "radius": 0.075,
+   "axis": [
+    -0.54223,
+    -0.84022,
+    -0.00373
+   ],
+   "length": 0.14999,
+   "width": 0.04184
+  },
+  {
+   "name": "slim_remote",
+   "h_up": 0.04,
+   "soft": false,
+   "foot": [
+    -0.32369,
+    0.49332,
+    -0.0097
+   ],
+   "radius": 0.07131,
+   "axis": [
+    0.51822,
+    -0.85525,
+    -0.00285
+   ],
+   "length": 0.14263,
+   "width": 0.03431
+  },
+  {
+   "name": "basket",
+   "h_up": 0.15,
+   "soft": false,
+   "foot": [
+    -0.60318,
+    0.95662,
+    -0.00815
+   ],
+   "radius": 0.121,
+   "axis": [
+    0.6247,
+    -0.78086,
+    -0.00247
+   ],
+   "length": 0.242,
+   "width": 0.238
+  }
+ ],
+ "head_fp": {
+  "centre": [
+   -0.31939,
+   -0.24074,
+   -0.01253
+  ],
+  "length": 0.05927,
+  "width": 0.0173,
+  "axis": [
+   0.73176,
+   -0.68156,
+   -0.00199
+  ]
+ },
+ "events": {
+  "slot": {
+   "dest": "tray",
+   "id": 6,
+   "along": "axis",
+   "margin_mm": 9.6,
+   "size_cm": [
+    6.6,
+    2.9
+   ],
+   "tight": false,
+   "alongs": [
+    "axis"
+   ],
+   "upright": false,
+   "kind": "slot"
+  },
+  "release_pose": {
+   "label": "抬起位倾角 +15°，释放位对齐（第 1 组方向），物体偏离竖直 +15.0°，关节变化 188°",
+   "tilt_deg": 15.0,
+   "shift_mm": 3.3,
+   "kind": "release_pose"
+  },
+  "lower_rejected": {
+   "msg": "[left] 直线运动无法规划：JointLimitError: [left] plan_l seed j7=-1.5708 超出 [-1.5708, 1.5708]；未下发",
+   "kind": "lower_rejected"
+  }
+ }
+}

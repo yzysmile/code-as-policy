@@ -1,0 +1,158 @@
+{
+  "instruction": "把桌面上的东西都放进收纳托盘里",
+  "objects": [
+    {
+      "name": "tray7",
+      "text": [
+        "storage tray",
+        "organizer tray"
+      ],
+      "point": [
+        522,
+        644
+      ],
+      "height_cm": [
+        11,
+        13
+      ],
+      "model": "tray7"
+    },
+    {
+      "name": "bottle",
+      "text": [
+        "water bottle",
+        "plastic bottle"
+      ],
+      "point": [
+        352,
+        513
+      ],
+      "height_cm": [
+        18,
+        24
+      ],
+      "force_n": 3,
+      "round": true
+    },
+    {
+      "name": "remote_large",
+      "text": [
+        "remote control",
+        "TV remote"
+      ],
+      "point": [
+        251,
+        643
+      ],
+      "height_cm": [
+        1,
+        3
+      ]
+    },
+    {
+      "name": "remote_small",
+      "text": [
+        "remote control",
+        "small remote"
+      ],
+      "point": [
+        162,
+        746
+      ],
+      "height_cm": [
+        1,
+        3
+      ]
+    },
+    {
+      "name": "eyeglass_case",
+      "text": [
+        "eyeglass case",
+        "glasses case",
+        "gray case"
+      ],
+      "point": [
+        760,
+        644
+      ],
+      "height_cm": [
+        2,
+        6
+      ]
+    },
+    {
+      "name": "tissue",
+      "text": [
+        "tissue pack",
+        "tissue box"
+      ],
+      "point": [
+        872,
+        642
+      ],
+      "height_cm": [
+        4,
+        8
+      ],
+      "soft": true
+    },
+    {
+      "name": "tablet",
+      "text": [
+        "tablet",
+        "tablet computer"
+      ],
+      "point": [
+        366,
+        896
+      ],
+      "height_cm": [
+        1,
+        3
+      ]
+    },
+    {
+      "name": "red_scoop",
+      "text": [
+        "red scoop",
+        "red dustpan"
+      ],
+      "point": [
+        888,
+        879
+      ],
+      "height_cm": [
+        2,
+        5
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "pick": "tablet",
+      "place_in": "tray7",
+      "vla": "tablet"
+    },
+    {
+      "pick": "tissue",
+      "place_in": "tray7",
+      "vla": "tissue"
+    },
+    {
+      "pick": "bottle",
+      "place_in": "tray7"
+    },
+    {
+      "pick": "remote_large",
+      "place_in": "tray7"
+    },
+    {
+      "pick": "remote_small",
+      "place_in": "tray7"
+    },
+    {
+      "pick": "eyeglass_case",
+      "place_in": "tray7"
+    }
+  ]
+}

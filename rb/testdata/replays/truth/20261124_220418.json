@@ -1,0 +1,83 @@
+{
+ "id": "20261124_220418",
+ "title": "2026-11-24 22:04 托盘：桌面 6 件放进 tray7（实机 4 件放入，细长遥控器、水瓶未放入，241 s）",
+ "objects": {
+  "tissue": {
+   "shape": "box",
+   "size": [
+    0.13,
+    0.05,
+    0.095
+   ]
+  },
+  "bottle": {
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ]
+  },
+  "slim_remote": {
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ],
+   "xy": [
+    -0.341,
+    -0.01
+   ]
+  },
+  "tv_remote": {
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ]
+  },
+  "grey_case": {
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ]
+  },
+  "blue_case": {
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ]
+  }
+ },
+ "actual": {
+  "completed": [
+   "tissue",
+   "grey_case",
+   "blue_case",
+   "tv_remote"
+  ]
+ },
+ "expect": {
+  "completed": [
+   "tissue",
+   "bottle",
+   "slim_remote",
+   "tv_remote",
+   "grey_case",
+   "blue_case"
+  ]
+ },
+ "known_defects": [
+  {
+   "check": "carry_dq",
+   "object": "grey_case",
+   "reason": "合成世界的放入顺序下，右臂把灰色眼镜盒立起放进远处的格 0（格 4 的释放位 j6 贴限位；近处的格 1 留给浅蓝眼镜盒，见 FAR_FIRST），需要大幅转腕，搬运各段关节变化合计约 375~480°，超过检查上限 300°；规划时为排在后面的组合（CARRY_DQ_MAX），各段的到位时间按 path_metrics 的 timed 检查"
+  }
+ ]
+}

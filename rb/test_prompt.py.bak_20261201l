@@ -1,0 +1,166 @@
+"""分割提示与几何对应的单元测试：文本优先的头部掩码（_head_mask_src，含格排除外壁的规则）、短语列表（_phrases）、配准平移下的覆盖比例（_register）。
+
+运行：cd rb && uv run --no-project --python 3.11 --with numpy --with opencv-python-headless --with scipy --with pytest \
+      python -m pytest test_prompt.py -q
+"""
+import numpy as np
+import pytest
+
+import motion as mo
+import target as tg
+import poses as ps
+
+H, W = 960, 1280
+
+
+def rect(x0, y0, x1, y1):
+    m = np.zeros((H, W), bool)
+    m[y0:y1, x0:x1] = True
+    return m
+
+
+class FakeSvc:
+    """segment(snap, cam, text, point)：text 按短语查表；point 返回固定的点提示掩码。"""
+
+    def __init__(self, by_text, point_mask):
+        self.by_text, self.point_mask, self.calls = by_text, point_mask, []
+
+    def segment(self, snap_id, cam, text=None, point=None):
+        self.calls.append(("text", text) if text else ("point", tuple(point)))
+        if text:
+            return [{"mask": m, "score": s} for m, s in self.by_text.get(text, [])]
+        return [{"mask": self.point_mask, "score": 1.0}]
+
+
+def test_phrases():
+    assert tg._phrases(None) == [] and tg._phrases("") == []
+    assert tg._phrases("orange") == ["orange"]
+    assert tg._phrases(["can", " ", "white jar "]) == ["can", "white jar"]
+
+
+def test_head_mask_prefers_text_instance_containing_point():
+    whole, leaf, other = rect(100, 700, 220, 800), rect(140, 740, 160, 760), rect(600, 600, 700, 700)
+    svc = FakeSvc({"orange": [(other, 0.9), (whole, 0.8)]}, leaf)
+    m, src = tg._head_mask_src(svc, "s", [150, 750], text="orange")
+    assert src == "text:orange" and m.sum() == whole.sum()
+    assert all(k == "text" for k, _ in svc.calls)                  # 文本可用时不做点提示
+
+
+def test_head_mask_tries_next_phrase_then_falls_back_to_point():
+    whole, part = rect(200, 620, 280, 710), rect(230, 650, 250, 670)
+    svc = FakeSvc({"white jar": [(whole, 0.6)]}, part)
+    m, src = tg._head_mask_src(svc, "s", [240, 666], text=["can", "white jar"])
+    assert src == "text:white jar" and m.sum() == whole.sum()
+    svc2 = FakeSvc({"can": [(rect(600, 600, 700, 700), 0.9)]}, part)  # 文本实例不包含给定点：退回点提示
+    m2, src2 = tg._head_mask_src(svc2, "s", [240, 666], text="can")
+    assert src2 == "point" and m2.sum() == part.sum()
+
+
+def test_head_mask_rejects_oversized_text_instance():
+    huge = rect(0, 300, 1280, 960)                                  # 超过图像面积 3%：桌面等背景
+    part = rect(230, 650, 250, 670)
+    m, src = tg._head_mask_src(FakeSvc({"table": [(huge, 0.9)]}, part), "s", [240, 666], text="table")
+    assert src == "point"
+
+
+class CavitySvc:
+    """格的头部掩码用：point 处及四周的点提示依次返回 point_masks[k]；带负点时返回 neg_mask；文本按短语查表。"""
+
+    def __init__(self, by_text, point_masks, neg_mask=None):
+        self.by_text, self.point_masks, self.neg_mask, self.calls = by_text, point_masks, neg_mask, []
+
+    def segment(self, snap_id, cam, text=None, point=None, neg=None):
+        if text:
+            self.calls.append(("text", text))
+            return [{"mask": m, "score": s} for m, s in self.by_text.get(text, [])]
+        if neg:
+            self.calls.append(("neg", tuple(map(tuple, neg))))
+            return [] if self.neg_mask is None else [{"mask": self.neg_mask, "score": 1.0}]
+        k = sum(1 for c in self.calls if c[0] == "point")
+        self.calls.append(("point", tuple(point)))
+        return [{"mask": self.point_masks[k % len(self.point_masks)], "score": 1.0}]
+
+
+def test_cavity_head_mask_excludes_masks_containing_the_outer_wall(monkeypatch):
+    """格（rim_lo 给出）：含外壁点的文本实例与点提示结果不采用；点提示都含外壁点时以外壁点为负点再提示一次；判据不能区分时
+    （负点提示仍含外壁点）结果与原做法相同。外壁点由标定求得（_wall_uv），这里固定为 (300, 760)。"""
+    monkeypatch.setattr(tg, "_wall_uv", lambda svc, point, rim_lo: (300, 760))
+    pt = [300, 700]
+    opening, tower = rect(250, 660, 350, 740), rect(240, 650, 360, 820)    # 塔体含开口与其前方的外壁（外壁点在其中）
+    # 1. 点提示有开口也有塔体：取不含外壁点者中面积最大的（原做法取面积最大者，即塔体）
+    svc = CavitySvc({}, [opening, tower, tower, opening, tower])
+    m, src = tg._head_mask_src(svc, "s", pt, rim_lo=0.11)
+    assert src == "point" and m.sum() == opening.sum() and not any(c[0] == "neg" for c in svc.calls)
+    assert tg._head_mask_src(CavitySvc({}, [opening, tower]), "s", pt)[0].sum() == tower.sum()     # 不是格：规则不变
+    # 2. 文本实例是塔体：不采用，改做点提示
+    svc = CavitySvc({"square holder": [(tower, 0.9)]}, [opening])
+    diag: dict = {}
+    m, src = tg._head_mask_src(svc, "s", pt, text="square holder", diag=diag, rim_lo=0.11)
+    assert src == "point" and m.sum() == opening.sum() and diag["phrases"][0]["wall"] == 1
+    # 3. 五个点提示都是塔体：负点提示得到开口
+    svc = CavitySvc({}, [tower], neg_mask=opening)
+    m, src = tg._head_mask_src(svc, "s", pt, diag=diag, rim_lo=0.11)
+    assert m.sum() == opening.sum() and diag["cavity"]["how"] == "point_neg" and ("neg", ((300.0, 760.0),)) in svc.calls
+    # 4. 开口沿视线方向很长、外壁点透过开口可见（文本实例、点提示、负点提示都含外壁点）：与原做法相同（文本实例）
+    slot = rect(270, 600, 330, 780)
+    svc = CavitySvc({"red slot": [(slot, 0.8)]}, [slot], neg_mask=slot)
+    m, src = tg._head_mask_src(svc, "s", pt, text="red slot", diag=diag, rim_lo=0.06)
+    assert src == "text:red slot" and m.sum() == slot.sum() and diag["cavity"]["how"] == "fallback"
+    # 5. 负点提示的结果不在塔体之内（分到别处）：不采用，退回原做法
+    svc = CavitySvc({}, [tower], neg_mask=rect(600, 600, 700, 760) | rect(295, 695, 305, 705))
+    m, src = tg._head_mask_src(svc, "s", pt, diag=diag, rim_lo=0.11)
+    assert m.sum() == tower.sum() and diag["cavity"]["how"] == "fallback"
+
+
+def test_register_absorbs_shift_and_measures_coverage():
+    core = rect(500, 400, 600, 460)
+    moved = rect(530, 380, 630, 440)                                 # 与必含区同样大小，平移 (30, −20)
+    cover, (du, dv) = tg._register(moved, core, 100)
+    assert cover > 0.95 and abs(du - 30) <= 4 and abs(dv + 20) <= 4
+    whole = rect(520, 370, 640, 450)                                 # 物体整体比必含区大：平移不唯一，只检查覆盖比例
+    assert tg._register(whole, core, 100)[0] > 0.95
+    half = rect(530, 380, 580, 440)                                  # 只覆盖必含区的一半（物体局部）
+    cover_half, _ = tg._register(half, core, 100)
+    assert 0.4 < cover_half < 0.6
+    far = rect(900, 100, 1000, 160)                                  # 超出搜索范围
+    assert tg._register(far, core, 100)[0] < 0.05
+
+
+def test_shape_class_uses_multiview_estimate():
+    assert tg.shape_class({"length": 0.079, "width": 0.078}, True) == "compact"        # 橙子
+    assert tg.shape_class({"length": 0.042, "width": 0.035}, True) == "compact"        # 比值 < 1.3 且相差 < 1 cm
+    assert tg.shape_class({"length": 0.173, "width": 0.045}, True) == "elongated"      # 香蕉
+    assert tg.shape_class({"length": 0.173, "width": 0.045}, False) == "unknown"       # 估计不可信：不旋转
+    assert tg.shape_class({"length": 0.173, "width": 0.045, "implausible": True}, True) == "unknown"
+
+
+def test_scene_boxes_skip_near_objects_and_convert_far_ones():
+    from types import SimpleNamespace
+    n = np.array([0.0, 0.0, 1.0])
+    cal = SimpleNamespace(table_n={"left": n}, table_p={"left": np.zeros(3)}, height_of=lambda arm, p: float(np.asarray(p)[2]))
+    obs = [{"name": "near", "foot": np.array([-0.40, 0.05, 0.0]), "axis": np.array([1.0, 0.0, 0.0]), "length": 0.06, "width": 0.04, "h_up": 0.08},
+           {"name": "far", "foot": np.array([-0.40, 0.30, 0.0]), "axis": np.array([0.0, 1.0, 0.0]), "length": 0.20, "width": 0.10, "h_up": 0.12},
+           {"name": "round", "foot": np.array([-0.60, -0.30, 0.0]), "axis": None, "radius": 0.04, "h_up": 0.07}]
+    svc = SimpleNamespace(calib=cal, path_obstacles=obs)
+    boxes = mo.scene_boxes(svc, "left", [np.array([-0.40, 0.0, 0.15]), np.array([-0.45, 0.0, 0.20])])
+    assert [b["name"] for b in boxes] == ["far", "round"]              # 起点附近的物体由夹爪点模型检查，不交给 robot_utils
+    far, rnd = boxes
+    assert far["box"] == [0.20, 0.10, 0.12] and np.allclose(far["xyz"], [-0.40, 0.30, 0.06])
+    assert abs(abs(far["rpy"][2]) - np.pi / 2) < 1e-6                  # 长边沿 y：绕 z 转 90°
+    assert rnd["box"] == [0.08, 0.08, 0.07] and far["margin"] == mo.SCENE_MARGIN
+
+
+def test_grasp_height_uses_model_upper_bound_when_available():
+    """有模型高度范围时指尖尽量低，只保证夹爪本体不碰顶面；腕部估计的顶面高度偏低或偏高都不改变结果的量级。"""
+    n = np.array([0.0, 0.0, 1.0])
+    R = np.column_stack([-n, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])          # 竖直向下
+    depth = mo.FINGER_LEN - 0.01
+    orange_low = {"height": 0.036, "height_top": 0.036, "vlm": (0.06, 0.09)}      # 估计偏低 3.6 cm（实际约 7 cm）
+    orange_high = {"height": 0.10, "height_top": 0.10, "vlm": (0.06, 0.09)}       # 估计偏高 10 cm
+    assert abs(ps.grasp_height(orange_low, R, n) - (0.09 - depth)) < 1e-9
+    assert abs(ps.grasp_height(orange_high, R, n) - (0.10 - depth)) < 1e-9          # 取较高者：夹爪本体不碰顶面
+    # 矮物体：指尖离桌面的高度按模型给的厚度下限取（2026-12-01 用户确认；此前一律降到桌面以上 2 mm，夹爪碰到桌面）：厚 3 cm 为上限 10 mm，
+    # 厚 1.3 cm 的薄物体仍为 2 mm；没有精修的估计顶面（这里 3 mm）不用来压低厚度
+    assert ps.grasp_height({"height": 0.003, "height_top": 0.003, "vlm": (0.03, 0.05)}, R, n) == ps.TABLE_CLEAR_MAX
+    assert ps.grasp_height({"height": 0.003, "height_top": 0.003, "vlm": (0.013, 0.025)}, R, n) == ps.GRASP_TABLE_CLEAR
+    assert abs(ps.grasp_height({"height": 0.10, "height_top": 0.10}, R, n) - (0.10 - min(ps.GRASP_DEPTH, depth))) < 1e-9   # 没有模型范围：原规则

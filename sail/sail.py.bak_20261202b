@@ -1,0 +1,1355 @@
+"""SAIL 的真机调度入口：a 仅内部恢复，b 内部恢复后调用 Agent 整体重新规划一次（_recover_all），d 全程直控，e 每件物体首次失败即调用
+Agent（每件一次，代替 Code 的内部重试）。
+
+调度器通过 rb_server 的 Unix socket 工作，不把模型请求放入机器人常驻服务。默认只规划；只有显式
+--execute 才下发运动。message_mode=typed 是论文与默认配置；untyped 仅供另行开展的真机消融，没有离线回放入口。
+
+    python sail/sail.py --plan plan.json --condition a --execute
+    python sail/sail.py --plan plan.json --condition b --model <视觉模型> --execute
+    python sail/sail.py --plan plan.json --condition e --model <视觉模型> --execute
+    python sail/sail.py --plan plan.json --condition d --model <视觉模型> --execute
+
+API key 只从配置 api_key_env 指定的环境变量读取；模型与网关取自 sail/agent_config.json，命令行参数优先。
+每次运行的事件写入输出目录的 JSONL；每次 Code 执行的完整 plan 与 result（含 timing）分别保存到
+plans/ 与 results/。trial_id、layout_id、event_id 和物体名用于关联这些产物。
+失败类型以 rb/signals.py 为准：执行器的失败（含执行前被拒绝的 <stage>_rejected）由 rb_server 在 do 的返回值 failed[] 中给出，
+调度器原样使用；调度器自身只产生 Agent 一侧的失败类型（AGENT_FAILURE_TYPES）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+from pathlib import Path
+from typing import Optional
+
+# rb/ 的模块（rbctl、task_plan、signals、dest_model）按平铺模块导入（rb/ 不是包，rb 内部也这样互相导入）。sail/ 与 rb/ 同级：
+# 把 rb/ 加入 sys.path（排在 sail/ 之后、site-packages 之前），使本目录的脚本可从任意工作目录运行，且不复制、不改动 rb/ 的代码。
+SAIL_DIR = Path(__file__).resolve().parent
+RB_DIR = SAIL_DIR.parent / "rb"
+for _p in (str(RB_DIR), str(SAIL_DIR)):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
+
+import dest_model  # noqa: E402
+import generate_plan as gp  # noqa: E402
+import rbctl  # noqa: E402
+import signals  # noqa: E402
+import task_plan as tp  # noqa: E402
+from vla_monitor import VlaAgentMonitor  # noqa: E402
+
+CONDITIONS = ("a", "b", "d", "e")
+MESSAGE_MODES = ("typed", "untyped")
+AGENT_SCOPES = ("batch", "item")
+RECOVERY_MODE = {"a": "internal", "b": "internal", "e": "immediate"}
+# Agent 的恢复动作（replan / change_slot / move_blocker 等）引起的执行：执行器不做内部重试、换臂与抓取方式切换，第一次失败即返回，
+# 每次 Agent 调用只对应一次实际尝试（每件至多 max_calls_per_item 次）。此前按条件取 internal：2026-12-01 21:12 new_4090，Agent 两次
+# 介入的大遥控器各自又被执行器内部重试 / 换臂，桌面上共尝试 5 次，现场看是“无限重试”
+AGENT_RECOVERY_MODE = "immediate"
+# 条件 b 的 Agent 介入（_recover_all，2026-12-01 用户定义）：整个任务只介入 BATCH_INTERVENTIONS 次。时机是初次执行（内部恢复开启）把桌面上的
+# 物体都处理完、仍有物体没有放入时；Agent 依据全部物体的状态与失败原因整体重新规划剩余物体，按新计划以 BATCH_RECOVERY_MODE 再执行一次
+# （每件只再抓一次，不重试、不换臂），再失败即为任务失败。此前逐件介入、每件 2 次决策，选择直控时每一步又是一次模型调用（2026-12-01
+# 22:06~22:10 new_4090：眼镜盒 2 次决策 + 6 步直控，22:10 人工中止）
+BATCH_INTERVENTIONS = 1
+# 条件 e（2026-12-01 用户定义）：相当于把 b 中“抓取失败后 Code 内部重新抓取”换成 Agent 介入。某件物体第一次失败即停下（recovery_mode
+# immediate），交给 Agent 决策一次，按其动作再执行一次（AGENT_RECOVERY_MODE），再失败即该件失败，其余物体照常继续。每件物体只介入一次，
+# 动作表不含直控（直控每一步都是一次模型调用）
+E_CALLS_PER_ITEM = 1
+DEFAULT_CALLS_PER_ITEM = 2         # b 的逐件介入（--agent-scope item）每件物体的 Agent 调用上限
+BATCH_RECOVERY_MODE = "single"
+BATCH_ACTION_MENU = {
+    "replan_all": {"tasks": "剩余物体的新任务列表（按执行顺序；每项含 pick，可改 place_in、slot、slots、upright）；没有列出的剩余物体按原任务再执行",
+                   "objects": "可选：物体感知与抓取提示的修改列表（每项含 name，其余字段见 action_fields.replan.object）",
+                   "skip": "可选：不再尝试的剩余物体名列表（确认无法放入时）"},
+    "give_up": {"reason": "放弃原因（剩余物体都不再尝试）"},
+}
+HOLDING_FORCE_N = 0.8              # 回 home 前（_home_if_free）夹持力不低于该值的臂视为夹着物体，不回 home（同 pickplace.GRASP_FORCE_MIN）
+CAMERAS = ("head", "left_wrist", "right_wrist")
+# 调度器自身产生的失败类型（Agent 一侧，不是执行器的失败）：不得与 rb/signals.py 的 FAILURE_TYPES 重名
+AGENT_FAILURE_TYPES = ("agent_action_invalid", "direct_control_incomplete")
+AGENT_SEMANTIC_INCOMPLETE = "agent_semantic_incomplete"     # VLA 结束后 Agent 没有判定技能完成（该失败的 trigger）
+
+ACTION_MENU = {
+    "replan": {"task": "可选：place_in、slot、slots、upright、vla 的修改", "object": "可选：物体感知与抓取提示的修改"},
+    "change_slot": {"place_in": "可选的新容器", "slot": "可选的新格号"},
+    "move_blocker": {"blocker": "阻挡物体名", "place_in": "阻挡物的目标容器", "slot": "可选格号"},
+    "operation_skill": {"skill": "rb/vla_tasks.json 中登记的技能 id", "place_in": "可选目标容器"},
+    "direct_control": {"goal": "直控目标", "max_steps": "可选步数上限", "time_budget_s": "可选时间上限"},
+    "give_up": {"reason": "放弃原因"},
+}
+# replan 的 task / object 允许的字段（与 task_plan 一致），随 action_menu 一并发给 Agent
+ACTION_FIELDS = {"replan.task": sorted(tp.TASK_KEYS), "replan.object": sorted(tp.OBJECT_KEYS)}
+# 各字段的取值与含义（随 action_fields 发给 Agent）：2026-11-30 Agent 把 grasp 当作抓取方向写了 "top"，被判为无效动作
+FIELD_GUIDE = {
+    "replan.task": {
+        "place_in": "目标容器的 name（须是已登记的物体）",
+        "slot": ("带模型托盘的格号（整数，见 containers 的 slots[].id；occupied_by 不为 null 的格已有物体，不能选），不写由程序分配。slot 只是建议：物体按实测尺寸放得进该格、且规划通过时"
+                 "优先采用，否则程序改用其他空格（纸巾包放不进 1 号格时仍回到 5 号格）；要限定格位用 slots。失败原因是搬运 / 释放姿态不可达时，"
+                 "改 slot 通常无效，应改 approach 或抓取提示"),
+        "slots": "只允许放进这些格（格号列表，硬约束）；tray7 的遥控器、眼镜盒已由程序限定为 [1, 2, 3, 4]，不能改放 5、6、7 号格",
+        "upright": "true：必须立起放入（立起只指把平躺的扁长物体转成长边竖直；本来就立着的瓶子、罐子不写，写了判为无效动作；纸巾包侧放不算立起），false：不得立起（硬约束）；tray7 的遥控器、眼镜盒已由程序限定为立起，纸巾包限定为不得立起，"
+                   "与托盘放置规则相反的改写判为无效动作",
+        "vla": "VLA 技能 id（见 skill_cards.vla）；实验一（不使用 VLA）时不要写",
+        "place_on / place_at": "格式已定义、执行未实现，不要使用",
+    },
+    "replan.object": {
+        "point": ("本次头部图像（1000×1000）上的 0–1000 坐标 [x, y]，须落在物体表面上。只在按本次图像重新定位后给出，"
+                  "不照抄 current_object.point 或失败说明中的坐标；不改位置时省略。point 只用于找到物体：抓取点由程序按分割出的整件物体确定，"
+                  "把 point 移到物体的某一端不会改变抓取位置；失败原因是两条臂都不可达（工作空间之外、没有逆解）时改 point 无效"),
+        "text": ("英文名词短语或短语列表（分割提示）。托盘的格用途按物体 name 与 text 中的关键词（remote、eyeglass / glasses、tissue、"
+                 "bottle 等）套用；眼镜盒的 text 用颜色加 case（例如 \"light blue case\"），含 glasses 的短语几乎分割不到"),
+        "height_cm": ("[下限, 上限] 厘米：当前摆放姿态下从桌面到最高点的高度（平放、侧放、立起各不相同）。下限被程序当作物体的最小厚度"
+                      "（判断指尖能否夹住侧面），矮物体写真实厚度、不压低；上限决定抓取高度。纸巾包侧放（13 × 5 cm 的面贴桌面）高约 9.5 cm，"
+                      "写 [9, 10]；不要为了通过放置检查而改写与图像不符的高度"),
+        "approach": f"抓取方向：{' / '.join(tp.APPROACHES)}（auto 由程序选择；top 顶部下抓；side 侧向抓取）。"
+                    "side 是两指水平夹住物体：物体在开合方向上的整件水平投影须不超过 9.6 cm（夹爪张开 10 cm），只适合直立的瓶、罐、杯；"
+                    "平放的扁长物体（遥控器、眼镜盒，长 14~20 cm）不要写 side，超宽时程序以 gripper_width_overflow 失败、不回退到 top。"
+                    "程序的回退只有两种：top 的搬运规划不通过时改试 side，side 的跟踪不可信时改试 top",
+        "grasp": f"{' / '.join(tp.GRASPS)}：pinch 只用于捏取表面一层（塑料膜、布料），不是抓取方向",
+        "grasp_part": ("抓取部位的英文名词或列表，例如 [\"handle\", \"grip\"]。只用于平放的、粗细不均的物体（螺丝刀、锤子的柄）；直立的瓶、罐、杯不要写"
+                       "（例如 \"cap\"）：部位的位置由头部图像投影得到，直立物体顶部的部位会被定位到物体后方约 10 cm 处"
+                       "（2026-12-01 水瓶写 cap 后三次抓到瓶子的左前方）"),
+        "force_n": f"夹持力 N，{tp.FORCE_RANGE_N[0]:g}~{tp.FORCE_RANGE_N[1]:g}",
+        "soft": ("true：两指夹持时整体明显变形的物体（纸巾包、毛绒玩具、布料）；外表包布或绒面的硬壳（眼镜盒）不是。"
+                 "soft 物体不改用侧抓，宽于夹爪时改为捏取"),
+        "round": "true：俯视轮廓为圆形（直立的瓶、罐、杯，球）",
+        "pinch_width_cm / pinch_depth_cm": "仅 grasp = pinch 时：张开宽度、压入深度（厘米）",
+    },
+}
+# 直控工具报错中出现这些字样时视为安全停止，立即终止（不作为反馈继续）
+SAFETY_WORDS = ("急停", "EmergencyStopped", "emergency")
+DIRECT_FEEDBACK_STEPS = 6       # 直控每一步向 Agent 反馈的最近步数
+
+# 条件 d（全程直控）的工具说明：Agent 独立完成，只依据图像、关节角、夹爪状态与参考文件（标定文件、URDF、TCP 偏移）自行计算，
+# 不提供程序算好的 TCP 位姿、物体位置或任何抓取代码；逆解与安全检查由驱动层（rb_server / robot_utils）完成
+DIRECT_CARD_D = {
+    "goal": "独立完成用户指令中的抓取与放置：自行从图像与标定计算物体位置，决定抓取位姿与动作顺序",
+    "frames": ("两条臂各有自己的基座坐标系（单位 m）；两臂基座之间的变换 T_leftbase_rightbase、各相机的内参与外参"
+               "（头部相机到基座、腕部相机到 link7 的手眼）、桌面平面等见 reference_files 中的标定文件；URDF 给出运动学（各关节轴、"
+               "连杆变换）；TCP 为两指指尖中点，相对 link7 的偏移见 tcp_link7。图像像素坐标 u 向右、v 向下，原点在左上角，尺寸见 images"),
+    "tools": {
+        "snap": {},
+        "move_tcp": {"arm": "left/right", "p": "TCP 目标位置 [x,y,z]，该臂基座坐标系，m",
+                     "psi": "手指开合方向在水平面内与该臂基座 x 轴的夹角 rad",
+                     "tilt": "可选：接近方向相对竖直向下（−桌面法向）的倾角 rad，缺省 0", "gripper": "可选：同时设置夹爪开合度 0~1"},
+        "move_rel": {"arm": "left/right", "d": "保持姿态，TCP 在该臂基座坐标系中平移 [dx,dy,dz] m"},
+        "gripper": {"arm": "left/right", "open": "开合度 0~1（1 为张开约 10 cm）", "width_m": "或目标宽度 m，二选一；夹持时略小于物体宽度，不要设为 0"},
+        "done": {"reason": "目标已达成"},
+        "give_up": {"reason": "无法继续"},
+    },
+    "constraints": "由驱动层检查工作空间、TCP 高度（不超过 0.5 m）、单次位移、速度、关节限位与碰撞；违反时该步报错并反馈给你",
+}
+# 条件 d 的工具结果只回传这些字段（不回传程序算出的位姿）
+DIRECT_D_RESULT_KEYS = ("executed", "snap_id", "target_open", "target_width_m", "open_after", "width_after_m", "error")
+
+CODE_CARD = {
+    "goal": "把已登记物体放入开口容器或带格位的收纳盒",
+    "inputs": "物体像素点、英文分割提示、高度先验、抓取提示、容器与格位",
+    "slot_assignment": "按尺寸与容器模型的格用途为全部物体统一分配空格；细长物体平放放不进任何空格时自动立起（长边竖直）放入（捏取的除外）",
+    "non_capabilities": ["任意 place_at/place_on", "通用推动", "搬动容器", "从格中取出物体"],
+    "recovery": "internal 模式自动换臂、顶/侧抓切换、重试和重排序；终止失败交给 Agent",
+}
+DIRECT_CARD = {
+    "goal": "用受限运动工具完成当前目标",
+    "tools": {
+        "snap": {},
+        "move_tcp": {"arm": "left/right", "p": "目标 TCP [x,y,z]", "psi": "开合方向角 rad", "tilt": "可选倾角 rad", "gripper": "可选 0~1"},
+        "move_rel": {"arm": "left/right", "d": "TCP 相对位移 [dx,dy,dz] m"},
+        "gripper": {"arm": "left/right", "open": "0~1，与 width_m 二选一", "width_m": "目标宽度 m"},
+        "done": {"reason": "目标已达成"},
+        "give_up": {"reason": "无法继续"},
+    },
+    "constraints": "由 rb_server 检查工作空间、TCP 高度、单次位移、速度、关节限位与目标碰撞；已登记物体允许接触",
+}
+
+
+class SailError(RuntimeError):
+    pass
+
+
+def parse_action(text: str) -> dict:
+    cleaned = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        cleaned = fenced.group(1)
+    try:
+        out = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise SailError(f"Agent 输出不是 JSON：{exc}；{text[:300]}") from exc
+    if not isinstance(out, dict) or not isinstance(out.get("action"), str):
+        raise SailError("Agent 输出须为包含 action 字符串的 JSON 对象")
+    out.setdefault("params", {})
+    if not isinstance(out["params"], dict):
+        raise SailError("Agent 输出的 params 必须是对象")
+    return out
+
+
+class OpenAIAgent:
+    def __init__(self, model: str, base_url: str = gp.DEFAULT_BASE_URL, api_key_env: str = "LLM_API_KEY",
+                 timeout: float = 60.0, retries: int = 2, thinking: dict | None = None):
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.api_key = os.environ.get(api_key_env)
+        if not self.api_key:
+            raise SailError(f"请设置环境变量 {api_key_env}")
+        self.timeout = float(timeout)
+        self.retries = int(retries)
+        self.thinking = thinking
+
+    def decide(self, messages: list) -> tuple[dict, dict]:
+        body = {"model": self.model, "temperature": 0, "messages": messages}
+        if self.thinking is not None:
+            body["thinking"] = self.thinking
+        attempt = 0
+        reparsed = False
+        while True:
+            attempt += 1
+            try:
+                payload = gp._request_json(self.base_url + "/chat/completions", self.api_key, self.timeout, body)
+                text = gp.response_text(payload)
+                try:
+                    return parse_action(text), {"model": self.model, "usage": payload.get("usage") or {}}
+                except SailError as exc:
+                    # 输出不是合法的动作 JSON（2026-12-01 15:05：引号、冒号全部是全角字符）：把原输出与解析错误交还模型重新输出一次。
+                    # temperature 为 0，原样重发会得到相同的输出，因此追加纠正消息；第二次仍不合法时抛出（调度器按 Agent 不可用处理）
+                    if reparsed:
+                        raise
+                    reparsed = True
+                    attempt -= 1
+                    body = dict(body, messages=list(messages) + [
+                        {"role": "assistant", "content": text},
+                        {"role": "user", "content": f"上一条输出无法解析：{str(exc)[:200]}。重新输出同一个决策：只输出一个 JSON 对象 "
+                                                    "{action, params, reason}，引号、冒号、逗号、括号一律用半角 ASCII 字符，不加任何其他文字。"}])
+            except urllib.error.HTTPError as exc:
+                raise SailError(f"Agent 请求失败：HTTP {exc.code}") from exc
+            except (TimeoutError, urllib.error.URLError) as exc:
+                if attempt > self.retries:
+                    raise SailError(f"Agent 网关不可用：{getattr(exc, 'reason', exc)}") from exc
+            except (ValueError, json.JSONDecodeError) as exc:
+                raise SailError(f"Agent 请求失败：{exc}") from exc
+
+
+class SocketTransport:
+    def __init__(self, sock: str = rbctl.SOCK, timeout: float = 1800.0):
+        self.sock = sock
+        self.timeout = float(timeout)
+
+    def __call__(self, request: dict) -> dict:
+        try:
+            resp = rbctl.send(request, self.sock, self.timeout)
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError) as exc:
+            raise SailError(f"无法连接 rb_server {self.sock}：{exc}") from exc
+        if not resp.get("ok"):
+            raise SailError(f"{request.get('cmd')} 失败：{resp.get('error')}")
+        return resp.get("data")
+
+
+class SailRunner:
+    def __init__(self, plan: dict, condition: str, agent=None, transport=None, out=None, execute: bool = False,
+                 message_mode: str = "typed", speed=None, max_calls_per_item: int | None = None,
+                 direct_max_steps: int = 30, direct_time_budget_s: float = 900.0,
+                 vla_monitor: bool = False, vla_monitor_interval_s: float = 5.0, trial_id: str | None = None,
+                 layout_id: str | None = None, direct_urdfs=None, plan_timing: dict | None = None, allow_vla: bool = True,
+                 agent_scope: str = "batch"):
+        if condition not in CONDITIONS:
+            raise ValueError(f"condition 须为 {CONDITIONS}，收到 {condition!r}")
+        if agent_scope not in AGENT_SCOPES:
+            raise ValueError(f"agent_scope 须为 {AGENT_SCOPES}，收到 {agent_scope!r}")
+        if message_mode not in MESSAGE_MODES:
+            raise ValueError(f"message_mode 须为 {MESSAGE_MODES}，收到 {message_mode!r}")
+        if vla_monitor_interval_s <= 0:
+            raise ValueError("vla_monitor_interval_s 必须大于 0")
+        if condition == "a" and vla_monitor:
+            raise ValueError("条件 a 不包含运行时 Agent；请用 b/e 开启 VLA 监测")
+        if condition != "a" and execute and agent is None:
+            raise ValueError("条件 b/d/e 实际执行需要 Agent")
+        if condition == "d" and not plan.get("tasks"):
+            # 条件 d（全程直控）没有初始 plan：只需要用户指令，物体与动作全部由 Agent 决定
+            if not plan.get("instruction"):
+                raise ValueError("条件 d 需要 instruction")
+            plan = {"instruction": plan["instruction"], "objects": list(plan.get("objects") or []), "tasks": []}
+            errors = []
+        else:
+            errors = tp.validate(plan)
+        if errors:
+            raise ValueError("plan 格式错误：" + "；".join(errors))
+        self.plan = copy.deepcopy(plan)
+        self.condition = condition
+        self.agent = agent
+        self.transport = transport or SocketTransport()
+        self.execute = bool(execute)
+        self.message_mode = message_mode
+        self.speed = speed
+        # 每件物体的 Agent 调用上限：缺省按条件取（e 为 E_CALLS_PER_ITEM，其余为 DEFAULT_CALLS_PER_ITEM），显式给出时照用
+        if max_calls_per_item is None:
+            max_calls_per_item = E_CALLS_PER_ITEM if condition == "e" else DEFAULT_CALLS_PER_ITEM
+        self.max_calls_per_item = int(max_calls_per_item)
+        # 条件 b 的介入方式：batch（缺省）整体重新规划一次（_recover_all）；item 为此前的逐件介入（_recover，每件 max_calls_per_item 次）
+        self.agent_scope = agent_scope
+        self.direct_max_steps = int(direct_max_steps)
+        self.direct_time_budget_s = float(direct_time_budget_s)
+        self.vla_monitor = bool(vla_monitor)
+        # False（实验一）：Agent 的动作表与技能卡片不含 VLA，选择 operation_skill 或在 replan.task 中写 vla 判为无效动作。
+        # 2026-11-30 实验一条件 b 中 Agent 对纸巾包选择了 operation_skill（tissue）：此前只限制了 plan 生成，没有限制 Agent 的动作
+        self.allow_vla = bool(allow_vla)
+        self.vla_monitor_interval_s = float(vla_monitor_interval_s)
+        self.vla_monitor_calls = 0
+        self.vla_final_calls = 0
+        self.vla_monitor_takeovers = 0
+        self.trial_id = trial_id or time.strftime("%Y%m%d_%H%M%S") + "_" + condition
+        self.layout_id = layout_id
+        self.out = Path(out) if out is not None else SAIL_DIR.parent / "logs" / "sail" / self.trial_id
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.out / (self.trial_id + ".jsonl")
+        self._log_lock = threading.Lock()
+        self._event_seq = 0
+        self._execution_seq = 0
+        self.moved: dict = {}
+        self.completed: set = set()
+        self.agent_verified: set = set()
+        self.terminal_failed: set = set()
+        self.call_counts: dict = {}
+        self.current_tasks: dict = {}
+        self.history: list = []
+        self.direct_observation = None
+        # 条件 d 的 URDF 参考文件（相对 robot_utils 仓库根目录，或绝对路径）
+        self.direct_urdfs = list(direct_urdfs) if direct_urdfs is not None else [
+            "src/robot_utils/ik/assets/nero_description.urdf",
+            "thrid_party/agx_arm_urdf/agx_gripper/urdf/agx_gripper_description.urdf"]
+        self._refs = None
+        # 同一次实验中各物体的完整失败上下文：每轮 Code 返回的失败（含内部尝试）与 Agent 每次的动作和结果，Agent 每次介入时全部给出
+        self.failure_history: dict = {}
+        self.plan_timing = plan_timing           # VLM 生成 plan 的耗时（generate_plan 的 plan.timing.json），写入网页的 LLM 思考耗时
+        # 调度事件转发到 rb_server 的任务记录（7091 页面）：只在真机执行且连接真实 rb_server 时，后台线程发送，失败不影响调度
+        self.rec_notes = bool(self.execute) and isinstance(self.transport, SocketTransport)
+        self._note_q = None
+
+    # ---- 转发到 rb_server 任务记录（7091）----
+    NOTE_EVENTS = {"run_start", "plan_generation", "code_request", "code_result", "observation", "agent_action", "agent_unavailable",
+                   "recovery_action_result", "recovery_reintervene", "recovery_end", "direct_action", "direct_tool_result",
+                   "direct_tool_error", "direct_safety_stop", "safety_stop", "vla_agent_verified", "vla_agent_not_complete", "run_end"}
+
+    @staticmethod
+    def _note_data(event: str, item: dict) -> dict:
+        """网页用的精简事件：去掉 plan 全文、机器人状态、图像路径与长结果，失败只保留名称、类型、错误与细节。"""
+        skip = {"plan", "state", "files", "event", "event_id", "trial_id", "item_id", "object_name"}
+        d = {k: v for k, v in item.items() if k not in skip}
+        if event == "code_request":
+            d["tasks"] = [t.get("pick") for t in (item.get("plan") or {}).get("tasks") or []]
+        if "failed" in d:
+            d["failed"] = [{k: f.get(k) for k in ("name", "arm", "failure_type", "trigger", "error", "details") if k in f}
+                           if isinstance(f, dict) else f for f in d.get("failed") or []]
+        if "result" in d:
+            d["result"] = str(d["result"])[:400]
+        return d
+
+    def _forward(self, event: str, item: dict) -> None:
+        if not self.rec_notes or event not in self.NOTE_EVENTS:
+            return
+        if self._note_q is None:
+            import queue
+
+            self._note_q = queue.Queue()
+
+            def worker():
+                while True:
+                    req = self._note_q.get()
+                    try:
+                        self.transport(req)
+                    except Exception:  # noqa: BLE001  网页记录失败不影响调度
+                        pass
+                    finally:
+                        self._note_q.task_done()
+
+            threading.Thread(target=worker, name="sail-rec-note", daemon=True).start()
+        self._note_q.put({"cmd": "rec_note", "trial_id": self.trial_id, "kind": event,
+                          "data": json.loads(json.dumps(self._note_data(event, item), ensure_ascii=False, default=str))})
+
+    def _flush_notes(self, timeout: float = 5.0) -> None:
+        q = self._note_q
+        if q is None:
+            return
+        t_end = time.time() + timeout
+        while q.unfinished_tasks and time.time() < t_end:
+            time.sleep(0.05)
+
+    def _write_json(self, directory: str, name: str, payload) -> str:
+        path = self.out / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=1, default=str) + "\n", encoding="utf-8")
+        return str(path)
+
+    def _log(self, event: str, **data) -> None:
+        with self._log_lock:
+            self._event_seq += 1
+            item = {"event_id": f"{self.trial_id}_evt{self._event_seq:06d}", "t": round(time.time(), 3),
+                    "trial_id": self.trial_id, "layout_id": self.layout_id, "condition": self.condition,
+                    "event": event, **data}
+            if "name" in item:
+                item.setdefault("item_id", item["name"])
+                item.setdefault("object_name", item["name"])
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(item, ensure_ascii=False, default=str) + "\n")
+        self._forward(event, item)
+
+    def _observe(self) -> dict:
+        snap = self.transport({"cmd": "snap"})
+        state = self.transport({"cmd": "state"})
+        obs = {"snap_id": snap["snap_id"], "files": snap["files"], "state": state}
+        self._log("observation", snap_id=snap["snap_id"], files=snap["files"], state=state)
+        return obs
+
+    def _containers(self) -> dict:
+        """plan 中带模型容器的格位说明（编号、形状、开口 mm），供 Agent 选择 slot；模型读取失败时省略。"""
+        out = {}
+        for o in self.plan.get("objects") or []:
+            if not o.get("model"):
+                continue
+            try:
+                import dest_model
+                mdl = dest_model.load(o["model"])
+            except Exception:  # noqa: BLE001  说明性信息，缺失不影响恢复
+                continue
+            # 各格当前的占用（本次实验中已放入的物体与 plan 中登记为已在格里的物体）：Agent 选 slot / slots 时只能选空格。
+            # 2026-12-01 16:28 实机：Agent 把白色遥控器改到 1 号格，而 1 号格已放入眼镜盒，程序仍只试了空着的 3、4 号格，白用一次调用
+            taken = {}
+            for q in list(self.plan.get("objects") or []) + [m for m in self.moved.values() if m]:
+                if q.get("inside") == o["name"] and q.get("inside_slot") is not None:
+                    taken[int(q["inside_slot"])] = q.get("name")
+            out[o["name"]] = {"model": o["model"], "slots": [
+                {"id": s_.get("id"), "shape": s_.get("shape"), "size_mm": s_.get("size"), "occupied_by": taken.get(s_.get("id"))}
+                for s_ in mdl.get("slots") or []]}
+        return out
+
+    @staticmethod
+    def _to_norm(pt) -> list:
+        """头部图像像素 → 0–1000 坐标（Agent 看到的头部图像为 1000×1000，与 generate_plan 相同的约定）。"""
+        w, h = gp.HEAD_SIZE
+        return [round(float(pt[0]) * gp.NORM_SCALE / w), round(float(pt[1]) * gp.NORM_SCALE / h)]
+
+    def _messages(self, obs: dict, name: str, failure: dict, task: dict, attempts: list | None = None) -> list:
+        obj = copy.deepcopy(next((o for o in self.plan["objects"] if o["name"] == name), {"name": name}))
+        if isinstance(obj.get("point"), (list, tuple)) and len(obj["point"]) == 2:
+            obj["point"] = self._to_norm(obj["point"])           # 最近一次登记的位置（物体被移动后已按重新拍摄更新）
+        payload = {
+            "instruction": self.plan.get("instruction"), "current_object": obj, "current_task": task,
+            "robot_state": obs["state"], "motion_state": "stopped", "skill_cards": self._skill_cards(), "action_menu": self._action_menu(),
+            "action_fields": ACTION_FIELDS, "action_field_guide": FIELD_GUIDE, "containers": self._containers(),
+            "coordinates": ("头部图像以 1000×1000 发送；current_object.point 与 replan.object.point 都是该图上的 0–1000 坐标 [x, y]（原点左上，"
+                            "x 向右、y 向下）。current_object.point 是最近一次登记的位置，物体可能已被移动：给出 point 时按当前头部图像重新确定。"
+                            "失败说明文字中的“头部图像像素”指 1280×960 原图"),
+            "previous_attempts": attempts or [],
+            # 全部任务物体的状态：Agent 每次只处理 current_object，但需要知道其余物体是否已放入、失败或尚未执行
+            # （2026-12-01 21:12 new_4090：水瓶已失败，Agent 两次介入的消息里只有大遥控器）
+            "task_status": self._task_status(name),
+            # _decide 在生成消息之前已把本次调用计入 call_counts：只给 used / max 时，Agent 在最后一次可用调用上看到 2/2，
+            # 把它读成“预算已用尽”而直接 give_up（2026-12-01 12:41 眼镜盒、15:05 remote_right）。这里明确给出本次调用的序号与此后剩余的次数
+            "agent_call_budget": {"this_call": self.call_counts.get(name, 0), "max": self.max_calls_per_item,
+                                  "remaining_after_this_call": max(self.max_calls_per_item - self.call_counts.get(name, 0), 0),
+                                  "note": "本次调用有效，给出的动作会被执行；remaining_after_this_call 为 0 只表示本次动作失败后不再询问"},
+        }
+        history = self.failure_history.get(name, [])
+        if self.message_mode == "typed":
+            payload["failure"] = {"type": failure.get("failure_type", signals.UNKNOWN), "error": failure.get("error"),
+                                  "details": failure.get("details") or {}, "arm": failure.get("arm"), "trigger": failure.get("trigger")}
+            # 同一次实验中该物体此前的全部失败：每轮 Code 执行的终止失败（details 含 internal_attempts / takes）与 Agent 每次的动作和结果
+            payload["failure_history"] = history
+        else:
+            payload["failure"] = {"stopped": True}
+            # untyped 消融：只给此前的动作与是否成功，不给失败类型与细节
+            payload["failure_history"] = [{"source": h.get("source"), "action": h.get("action"), "ok": h.get("ok")} for h in history]
+            payload["previous_attempts"] = [{"action": a.get("action"), "ok": a.get("ok")} for a in attempts or []]
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        content = [{"type": "text", "text": "只输出一个 JSON：{action, params, reason}。从 action_menu 中选择一个动作。\n" + text}]
+        for cam in CAMERAS:
+            raw = (obs["files"].get(cam) or {}).get("raw")
+            if raw:
+                content.append({"type": "text", "text": cam + ("（1000×1000，坐标 0–1000）" if cam == "head" else "")})
+                size = gp.MODEL_HEAD_SIZE if cam == "head" else None
+                content.append({"type": "image_url", "image_url": {"url": gp.image_url(Path(raw), size=size), "detail": "high"}})
+        return [{"role": "system", "content": ("你是 SAIL 的恢复决策器。优先满足安全约束和 skill_cards，只输出 JSON，不输出 Markdown。"
+                                               "params 只用 action_menu 与 action_fields 列出的字段，取值按 action_field_guide。"
+                                               "只有在 skill_cards 所列能力无法完成当前物体时才选 give_up；agent_call_budget 不是 give_up 的理由"
+                                               "（本次调用给出的动作一定会被执行）。JSON 的引号、冒号、逗号一律用半角 ASCII 字符。")},
+                {"role": "user", "content": content}]
+
+    def _task_status(self, current: str) -> list:
+        """各任务物体的状态（Agent 消息的 task_status）：completed / failed（恢复已结束）/ current / failed_pending（本轮执行失败、
+        排在当前物体之后处理）/ pending（尚未执行），失败的另给最近一次的失败类型与错误。"""
+        out = []
+        for t in self.plan.get("tasks") or []:
+            n = t["pick"]
+            hist = [h for h in self.failure_history.get(n, []) if h.get("failure_type")]
+            if n in self.completed:
+                st = "completed"
+            elif n == current:
+                st = "current"
+            elif n in self.terminal_failed:
+                st = "failed"
+            elif hist:
+                st = "failed_pending"
+            else:
+                st = "pending"
+            item = {"name": n, "status": st}
+            if hist and st != "completed" and self.message_mode == "typed":     # untyped 消融：只给状态，不给失败类型与错误
+                item.update(last_failure_type=hist[-1].get("failure_type"), last_error=str(hist[-1].get("error") or "")[:200])
+            out.append(item)
+        return out
+
+    def _home_if_free(self, reason: str) -> None:
+        """两臂回 home（rb_server 的 home 指令，空载、先左后右），只在真机执行时。夹持力不低于 HOLDING_FORCE_N 的臂视为夹着物体，
+        不回 home（记事件 home_skipped）。失败只记录，不中止调度。2026-12-01 21:13 new_4090：执行器回 home 失败、Agent 直控结束后，
+        右臂一直停在托盘 / 水瓶旁，任务结束时也没有回 home。"""
+        if not self.execute:
+            return
+        try:
+            state = self.transport({"cmd": "state"})
+        except (SailError, OSError) as exc:
+            self._log("home_error", reason=reason, error=f"读取状态失败：{exc}")
+            return
+        arms, held = [], []
+        for arm in ("left", "right"):
+            st = state.get(arm) if isinstance(state, dict) else None
+            if not isinstance(st, dict):
+                continue
+            force = abs(float(((st.get("gripper") or {}).get("force_n")) or 0.0))
+            (held if force >= HOLDING_FORCE_N else arms).append(arm)
+        if held:
+            self._log("home_skipped", reason=reason, arms=held, why=f"夹持力不低于 {HOLDING_FORCE_N} N，可能夹着物体")
+        if not arms:
+            return
+        try:
+            res = self.transport({"cmd": "home", "arms": arms, "execute": True})
+            self._log("home", reason=reason, arms=arms, result=res)
+        except (SailError, OSError) as exc:
+            self._log("home_error", reason=reason, arms=arms, error=str(exc))
+
+    def _action_menu(self) -> dict:
+        drop = ({"operation_skill"} if not self.allow_vla else set()) | ({"direct_control"} if self.condition == "e" else set())
+        return {k: v for k, v in ACTION_MENU.items() if k not in drop}
+
+    def _skill_cards(self) -> dict:
+        cards = self.skill_cards()
+        drop = ({"vla"} if not self.allow_vla else set()) | ({"direct_control"} if self.condition == "e" else set())
+        return {k: v for k, v in cards.items() if k not in drop}
+
+    @staticmethod
+    def skill_cards() -> dict:
+        vlas = {}
+        for name, spec in tp.vla_registry().items():         # rb/vla_tasks.json（执行层的 VLA 登记表）；没有登记表时为空
+            vlas[name] = {"goal": spec.get("object"), "prompt": spec.get("prompt"), "destination_model": spec.get("dest_model"),
+                          "slot": spec.get("slot"), "timeout_s": spec.get("timeout_s"),
+                          "non_capabilities": ["任意物体通用抓放", "语义目标选择", "失败原因内省"]}
+        return {"code_policy": CODE_CARD, "vla": vlas, "direct_control": DIRECT_CARD}
+
+    def _decide(self, obs: dict, name: str, failure: dict, task: dict, attempts: list | None = None) -> dict | None:
+        self.call_counts[name] = self.call_counts.get(name, 0) + 1
+        t0 = time.time()
+        try:
+            action, meta = self.agent.decide(self._messages(obs, name, failure, task, attempts))
+        except (SailError, OSError) as exc:
+            self._log("agent_unavailable", name=name, error=str(exc), seconds=round(time.time() - t0, 3))
+            return None
+        self._log("agent_action", name=name, action=action, message_mode=self.message_mode,
+                  seconds=round(time.time() - t0, 3), **meta)
+        return action
+
+    def _update_state(self, result: dict) -> None:
+        done = set(result.get("completed") or [])
+        self.completed.update(done)
+        # 执行器重新拍摄后被移动的物体（do 返回的 relocated：物体名 → 头部图像原图像素 [u, v]）：用新的像素点更新 plan
+        # （之后给 Agent 的 current_object 与重试的 plan 都用新位置）。
+        # 2026-11-30：水瓶第一次侧抓被推开，Agent 照抄 plan 中的旧 point，重试时登记阶段“该点没有分割到物体”
+        reloc = result.get("relocated") or {}
+        for o in self.plan["objects"]:
+            pt = reloc.get(o["name"])
+            if pt is not None and o["name"] not in done and isinstance(pt, (list, tuple)) and len(pt) == 2:
+                o["point"] = [float(pt[0]), float(pt[1])]
+        if reloc:
+            self._log("relocated", points=reloc)
+        by_name = {o["name"]: o for o in self.plan["objects"]}
+        for name in done:
+            self.moved[name] = None
+        for cname, slots in (result.get("occupancy") or {}).items():
+            container = by_name.get(cname)
+            if container is None:
+                continue
+            for sid, info in slots.items():
+                name = info.get("name")
+                if name not in done:
+                    continue
+                above = info.get("above_rim_cm") or 0.0
+                self.moved[name] = {"name": name, "point": list(container["point"]), "inside": cname,
+                                    "inside_slot": int(sid), "height_cm": [0.0, max(0.0, float(above))]}
+
+    def _verify_vla(self, result: dict, plan: dict, monitor) -> None:
+        """V0 在结束后判一次，V1 已判 done 时不重复；语义完成不依赖原位置掩码。"""
+        tasks = [t for t in plan["tasks"] if t.get("vla")]
+        if not tasks or not self.execute or self.condition not in ("b", "e"):
+            return
+        attempted = {s["task"]["pick"] for s in result.get("segments") or []
+                     if s.get("kind") == "vla" and isinstance(s.get("task"), dict)}
+        for task in tasks:
+            name = task["pick"]
+            if name in self.agent_verified or (name not in attempted and name not in (result.get("completed") or [])):
+                continue
+            obs = self._observe()
+            images = {cam: Path(info["raw"]).name for cam, info in obs["files"].items() if info.get("raw")}
+            first = next((info["raw"] for info in obs["files"].values() if info.get("raw")), None)
+            root = Path(first).parent if first else self.out
+            prompt = self.skill_cards()["vla"].get(task["vla"], {}).get("prompt") or task["vla"]
+            manifest = {"seq": 1, "wall_s": time.time(), "elapsed_s": result.get("seconds"), "prompt": prompt,
+                        "state": obs["state"], "images": images, "chunks": 0, "started": True,
+                        "runtime_event": result.get("error")}
+            judge = VlaAgentMonitor(self.agent, self.transport, root, self.vla_monitor_interval_s, self._log)
+            judge.process(root / "latest.json", manifest)
+            self.vla_final_calls += judge.calls
+            if judge.completed:
+                self.completed.add(name)
+                self.agent_verified.add(name)
+                self.moved[name] = None
+                if name not in result.setdefault("completed", []):
+                    result["completed"].append(name)
+                self._log("vla_agent_verified", name=name, vla=task["vla"], phase="final")
+            else:
+                self.completed.discard(name)
+                self.moved.pop(name, None)
+                if name in result.setdefault("completed", []):
+                    result["completed"].remove(name)
+                event = {"name": name, "kind": "vla", "failure_type": signals.UNKNOWN, "terminal": True,
+                         "trigger": AGENT_SEMANTIC_INCOMPLETE, "error": "Agent 未判定 VLA 技能完成",
+                         "details": {"vla": task["vla"]}}
+                result["failed"] = [x for x in result.get("failed") or [] if x.get("name") != name] + [event]
+                self._log("vla_agent_not_complete", name=name, vla=task["vla"])
+
+    def _execute(self, plan: dict, recovery_mode: str | None = None) -> dict:
+        """recovery_mode：执行器内部恢复的开关（缺省按条件取 RECOVERY_MODE）。Agent 的恢复动作引起的执行传 AGENT_RECOVERY_MODE。"""
+        observe = bool(self.execute and self.vla_monitor and tp.has_vla(plan))
+        req = {"cmd": "do", "plan": plan, "execute": self.execute,
+               "recovery_mode": recovery_mode or RECOVERY_MODE.get(self.condition, "internal"), "vla_observe": observe}
+        if self.speed is not None:
+            req["speed"] = self.speed
+        self._execution_seq += 1
+        execution_id = f"exec_{self._execution_seq:04d}"
+        # 同一次实验的各次 do 在 7091 页面续写到同一条任务记录
+        req.update(trial_id=self.trial_id, execution_id=execution_id)
+        plan_path = self._write_json("plans", f"{execution_id}_plan.json", plan)
+        self._log("code_request", execution_id=execution_id, plan=plan, plan_path=plan_path,
+                  execute=self.execute, recovery_mode=req["recovery_mode"], vla_observe=observe)
+        monitor = None
+        if observe:
+            # VLA 在 rb_server 进程内运行（rb/vla_exec.py）；vla_observe=true 时观测发布到 <ping 返回的 out>/vla
+            server = self.transport({"cmd": "ping"})
+            root = Path(server["out"]) / "vla"
+            monitor = VlaAgentMonitor(self.agent, self.transport, root, self.vla_monitor_interval_s, self._log)
+            monitor.start()
+        try:
+            result = self.transport(req)
+        finally:
+            if monitor is not None:
+                monitor.stop()
+                self.vla_monitor_calls += monitor.calls
+                self.vla_monitor_takeovers += int(monitor.triggered)
+        # 执行前被拒绝（format / capability / resolve / precheck，机械臂没有运动）时，rb_server 的返回值自带 failed
+        # （signals.rejected：类型 <stage>_rejected，trigger rejected），与执行中的失败一样进入失败历史与恢复，调度器不另行合成
+        self.history.append(result)
+        self._update_state(result)
+        if result.get("home_error"):
+            # 执行器回 home 失败（已重试一次，见 pickplace.run 的 home_error）：已放入的物体照常记为完成，这里再让两臂回 home
+            self._log("code_home_error", execution_id=execution_id, home_error=result["home_error"])
+            self._home_if_free("code_home_error")
+        if monitor is not None and getattr(monitor, "completed", False):
+            for task in plan["tasks"]:
+                name = task["pick"]
+                if task.get("vla") and name not in self.agent_verified:
+                    self.completed.add(name)
+                    self.agent_verified.add(name)
+                    self.moved[name] = None
+                    if name not in result.setdefault("completed", []):
+                        result["completed"].append(name)
+                    self._log("vla_agent_verified", name=name, vla=task["vla"], phase="monitor")
+                    break
+        self._verify_vla(result, plan, monitor)
+        result_path = self._write_json("results", f"{execution_id}_result.json", result)
+        for f in self._events(result):              # 本轮 Code 的终止失败记入失败历史（details 含本轮的内部尝试）
+            if f.get("name"):
+                self.failure_history.setdefault(f["name"], []).append({
+                    "source": "code", "execution_id": execution_id, "recovery_mode": req["recovery_mode"],
+                    "tasks": [t.get("pick") for t in plan.get("tasks") or []], "arm": f.get("arm"),
+                    "failure_type": f.get("failure_type"), "trigger": f.get("trigger"), "error": f.get("error"),
+                    "details": f.get("details") or {}})
+        self._log("code_result", execution_id=execution_id, plan_path=plan_path, result_path=result_path,
+                  accepted=result.get("accepted"), completed=result.get("completed") or [],
+                  failed=result.get("failed") or [], error=result.get("error"), seconds=result.get("seconds"),
+                  timing=result.get("timing"), recovery_mode=req["recovery_mode"], vla_observe=observe)
+        return result
+
+    def _objects(self) -> list:
+        out = []
+        for obj in self.plan["objects"]:
+            name = obj["name"]
+            if name in self.moved:
+                if self.moved[name] is not None:
+                    out.append(copy.deepcopy(self.moved[name]))
+            else:
+                out.append(copy.deepcopy(obj))
+        return out
+
+    def _single_plan(self, task: dict) -> dict:
+        plan = {"objects": self._objects(), "tasks": [copy.deepcopy(task)]}
+        if self.plan.get("instruction") is not None:
+            plan["instruction"] = self.plan["instruction"]
+        errors = tp.validate(plan) + tp.unsupported(plan)
+        if errors:
+            raise SailError("恢复动作生成了不支持的 plan：" + "；".join(errors))
+        return plan
+
+    def _task(self, name: str) -> dict:
+        if name in self.current_tasks:
+            return copy.deepcopy(self.current_tasks[name])
+        for task in self.plan["tasks"]:
+            if task.get("pick") == name:
+                return copy.deepcopy(task)
+        raise SailError(f"找不到物体 {name} 对应的任务")
+
+    @staticmethod
+    def _event(name: str, result: dict) -> dict:
+        candidates = [x for x in result.get("failed") or [] if x.get("name") == name]
+        if candidates:
+            return candidates[-1]
+        err = result.get("error")
+        if isinstance(err, dict) and err.get("name") == name:
+            return err
+        errors = result.get("errors") or ["执行器未放入该物体"]
+        return {"name": name, "error": str(errors), "failure_type": "predispatch_recheck_failed", "kind": "other",
+                "terminal": True, "trigger": "internal_recovery_exhausted", "details": {}}
+
+    @staticmethod
+    def _events(result: dict) -> list:
+        out = {}
+        for item in result.get("failed") or []:
+            if item.get("name"):
+                out[item["name"]] = item
+        # 两条臂都够不到而跳过的物体（skipped，执行器没有为它们给出 failed）：按原因归为带类型失败。rb_server 已给出 failed 的物体
+        # （例如 precheck 被拒绝时 skipped 与 failed 列出同一批物体，failed 为 precheck_rejected）以执行器的为准，不覆盖
+        for item in result.get("skipped") or []:
+            name = item.get("name")
+            if not name or name in out:
+                continue
+            reason = item.get("reason") or item.get("error") or "执行前检查未通过"
+            # 选臂预检（poses.grasp_reachable）的原因自 2026-12-01 起按类别计数（“各接近姿态的抓取位都不可行（N 个候选：运动学无解 …、
+            # TCP 单次位移超过上限 …）”），不再含“逆解”二字：按“接近姿态”同样归为接近不可行
+            out[name] = {"name": name, "error": reason, "kind": "plan", "terminal": True,
+                         "trigger": "first_typed_failure" if result.get("recovery_mode") == "immediate" else "internal_recovery_exhausted",
+                         "failure_type": "approach_path_infeasible" if any(x in reason for x in ("工作空间", "逆解", "可达", "接近姿态"))
+                         else "grasp_segment_infeasible",
+                         "details": {"arms": item.get("arms"), "stage": result.get("stage") or "precheck"}}
+        err = result.get("error")
+        if isinstance(err, dict) and err.get("name"):
+            out.setdefault(err["name"], err)
+        return list(out.values())
+
+    def _upright_against_rule(self, name: str, task: dict, task_patch: dict) -> Optional[str]:
+        """Agent 的 replan.task 写的 upright 与目标托盘模型的放置规则（rb/dest_models/<模型>.json 的 place_rules，dest_model.place_rule）
+        相反时返回说明，否则 None。plan 的 upright 在 rb 中优先于放置规则（用户可以据此改变规则），Agent 的恢复动作不能这样做：
+        2026-12-01 14:35 实机，纸巾包按偏低的高度算得过宽、规则又不许立起而没有放入，Agent 的 replan 写了 "upright": true，
+        纸巾包被立起放进 2 号格（抬起倾角 45°、搬运关节合计 385°，落定后顶端 17 cm），正是规则禁止的结果。"""
+        up = task_patch.get("upright")
+        if up is None:
+            return None
+        obj0 = next((o for o in self.plan.get("objects") or [] if o.get("name") == name), {})
+        if up is True and obj0.get("round"):
+            # 2026-12-01 20:17 实机：直立的水瓶被写了 "upright": true，rb 只在立起放入的格中选，两次调用都没有抓取
+            return (f"{name} 是圆形物体（round），按桌面上的姿态放入；upright 只用于把平躺的扁长物体转成长边竖直，不要写 upright: true")
+        box = next((o for o in self.plan.get("objects") or [] if o.get("name") == task.get("place_in")), None)
+        obj = next((o for o in self.plan.get("objects") or [] if o.get("name") == name), {})
+        if not box or not box.get("model"):
+            return None
+        try:
+            rule = dest_model.place_rule(dest_model.load(box["model"]), name, obj.get("text"))
+        except Exception:  # noqa: BLE001  （模型文件读不到：不据此拒绝）
+            return None
+        if rule is None or rule.get("upright") is None or bool(up) == rule["upright"]:
+            return None
+        return (f"{box['model']} 的放置规则限定 {name} {'必须立起' if rule['upright'] else '不得立起'}（{rule.get('why') or ''}），"
+                f"replan.task 不能把 upright 改成 {str(bool(up)).lower()}；可改格（slot）、改抓取提示，或放弃")
+
+    def _invalid(self, name: str, msg: str, **details) -> dict:
+        """Agent 的动作本身无效：不执行，作为带类型失败（agent_action_invalid）反馈给 Agent，在调用预算内重新决策。"""
+        return {"ok": False, "terminal": False, "error": msg,
+                "failure": {"name": name, "kind": "agent", "failure_type": "agent_action_invalid", "terminal": False,
+                            "error": msg, "details": {"error": msg, **details}}}
+
+    def _retry(self, name: str, task: dict) -> dict:
+        try:
+            plan = self._single_plan(task)
+        except SailError as exc:
+            return self._invalid(name, str(exc))
+        try:
+            result = self._execute(plan, AGENT_RECOVERY_MODE)
+        except SailError as exc:
+            return {"ok": False, "terminal": True, "error": str(exc)}
+        if name in (result.get("completed") or []):
+            return {"ok": True, "result": result}
+        failure = self._event(name, result)
+        holding = isinstance(result.get("error"), dict) and result["error"].get("holding")
+        return {"ok": False, "terminal": bool(holding), "failure": failure, "result": result}
+
+    def _move_blocker(self, name: str, task: dict, params: dict) -> dict:
+        blocker = params.get("blocker")
+        dest = params.get("place_in")
+        if blocker not in {o["name"] for o in self.plan["objects"]} or dest not in {o["name"] for o in self.plan["objects"]}:
+            return self._invalid(name, "move_blocker 需要已登记的 blocker 与 place_in",
+                                 registered=[o["name"] for o in self.plan["objects"]])
+        move = {"pick": blocker, "place_in": dest}
+        if params.get("slot") is not None:
+            move["slot"] = params["slot"]
+        try:
+            plan = self._single_plan(move)
+        except SailError as exc:
+            return self._invalid(name, str(exc))
+        try:
+            result = self._execute(plan, AGENT_RECOVERY_MODE)
+        except SailError as exc:
+            return {"ok": False, "terminal": True, "error": str(exc)}
+        if blocker not in (result.get("completed") or []):
+            return {"ok": False, "terminal": True, "failure": self._event(blocker, result)}
+        return self._retry(name, task)
+
+    def _reference_files(self) -> dict:
+        """条件 d 的参考文件：rb_server 当前加载的标定文件全文、TCP 偏移、Nero 与夹爪 URDF 全文（读取失败的项省略）。只读一次。"""
+        if getattr(self, "_refs", None) is not None:
+            return self._refs
+        refs: dict = {}
+        try:
+            info = self.transport({"cmd": "ping"}) or {}
+        except SailError:
+            info = {}
+        calib = info.get("calib") if isinstance(info, dict) else None
+        if calib and Path(calib).is_file():
+            refs[Path(calib).name] = Path(calib).read_text(encoding="utf-8")
+        if isinstance(info, dict) and info.get("tcp_link7"):
+            refs["tcp_link7"] = {"tcp_link7_m": info["tcp_link7"], "source": info.get("tcp_source")}
+        try:
+            import importlib.util
+            spec = importlib.util.find_spec("robot_utils")
+            root = Path(spec.origin).resolve().parents[2] if spec and spec.origin else None
+        except Exception:  # noqa: BLE001
+            root = None
+        for rel in self.direct_urdfs:
+            f = Path(rel) if Path(rel).is_absolute() or root is None else root / rel
+            if f.is_file():
+                refs[f.name] = f.read_text(encoding="utf-8")
+        self._refs = refs
+        self._log("direct_reference_files", files=sorted(refs))
+        return refs
+
+    @staticmethod
+    def _joint_state(state: dict) -> dict:
+        """条件 d 的状态：只保留各臂关节角、夹爪开合与读数、急停状态，去掉程序算出的位姿与 TCP。"""
+        out = {}
+        for arm, st in (state or {}).items():
+            if not isinstance(st, dict):
+                continue
+            g = st.get("gripper") if isinstance(st.get("gripper"), dict) else {}
+            out[arm] = {k: v for k, v in {"joints_rad": st.get("joints"), "gripper_open": st.get("gripper_open"),
+                                          "gripper_width_m": st.get("gripper_width_m"), "gripper_force_n": g.get("force_n"),
+                                          "estop": st.get("estop")}.items() if v is not None}
+        return out
+
+    def _direct(self, goal: str, max_steps: int | None = None, time_budget_s: float | None = None,
+                independent: bool = False) -> dict:
+        """受限直控。independent=True（条件 d）：Agent 独立完成，只给图像、关节角、夹爪与参考文件（标定、URDF），
+        工具结果不回传程序算出的位姿；independent=False（b/e 的 direct_control）维持原有信息。"""
+        steps = self.direct_max_steps if max_steps is None else min(self.direct_max_steps, int(max_steps))
+        budget = self.direct_time_budget_s if time_budget_s is None else min(self.direct_time_budget_s, float(time_budget_s))
+        t0 = time.time()
+        history = []
+        for step in range(steps):
+            if time.time() - t0 >= budget:
+                break
+            obs = self._observe()
+            # 持续观察和工具反馈（实验文档条件 d）：最近几步的动作与工具结果 / 报错一并交给 Agent
+            recent = [{"step": h_.get("step"), "action": (h_.get("action") or {}).get("action"),
+                       "params": (h_.get("action") or {}).get("params"), "ok": h_.get("ok", True),
+                       "error": h_.get("error"), "result": None if h_.get("error") else str(h_.get("result"))[:300]}
+                      for h_ in history[-DIRECT_FEEDBACK_STEPS:]]
+            if independent:
+                images = {cam: (obs["files"].get(cam) or {}).get("size") for cam in CAMERAS if (obs["files"].get(cam) or {}).get("raw")}
+                payload = {"goal": goal, "robot_state": self._joint_state(obs["state"]), "skill_card": DIRECT_CARD_D,
+                           "images": images, "remaining_steps": steps - step, "recent_steps": recent,
+                           "reference_files": self._reference_files()}
+                system = ("你独立控制一台桌面双臂机器人完成任务。没有任何现成的感知或抓取程序可用：物体位置、抓取位姿都要你依据图像、"
+                          "关节角与 reference_files 中的标定文件和 URDF 自行计算。每一步只输出 {action, params, reason}；"
+                          "action 为 snap/move_tcp/move_rel/gripper/done/give_up。")
+            else:
+                payload = {"goal": goal, "robot_state": obs["state"], "skill_card": DIRECT_CARD, "remaining_steps": steps - step,
+                           "recent_steps": recent}
+                system = "每一步只输出 {action, params, reason}；action 为 snap/move_tcp/move_rel/gripper/done/give_up。"
+            content = [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, default=str)}]
+            for cam in CAMERAS:
+                raw = (obs["files"].get(cam) or {}).get("raw")
+                if raw:
+                    if independent:
+                        content.append({"type": "text", "text": f"{cam} 相机图像（原始分辨率 {images.get(cam)}）"})
+                    content.append({"type": "image_url", "image_url": {"url": gp.image_url(Path(raw)), "detail": "high"}})
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
+            self.call_counts["direct"] = self.call_counts.get("direct", 0) + 1
+            t_decide = time.time()
+            try:
+                action, meta = self.agent.decide(messages)
+            except (SailError, OSError) as exc:
+                self._log("agent_unavailable", goal=goal, error=str(exc))
+                return {"ok": False, "terminal": True, "error": str(exc), "steps": history}
+            self._log("direct_action", step=step + 1, action=action, seconds=round(time.time() - t_decide, 3), **meta)
+            name, params = action["action"], action["params"]
+            if name == "done":
+                return {"ok": True, "steps": history + [action]}
+            if name == "give_up":
+                return {"ok": False, "terminal": True, "gave_up": True, "steps": history + [action]}
+            if name not in DIRECT_CARD["tools"] or name in ("done", "give_up"):
+                msg = f"非法直控动作 {name}；可用：{sorted(DIRECT_CARD['tools'])}"
+                history.append({"step": step + 1, "action": action, "ok": False, "error": msg})
+                self._log("direct_tool_error", step=step + 1, action=name, error=msg)
+                continue
+            req = {"cmd": name, **params}
+            if name.startswith("move_") or name == "gripper":
+                req["execute"] = self.execute
+            try:
+                result = self.transport(req)
+            except SailError as exc:
+                msg = str(exc)
+                if any(w in msg for w in SAFETY_WORDS):
+                    self._log("direct_safety_stop", step=step + 1, action=name, error=msg)
+                    return {"ok": False, "terminal": True, "safety": True, "error": msg, "steps": history}
+                # 工具报错（越界、不可达等）不终止直控：作为反馈交给 Agent 调整
+                history.append({"step": step + 1, "action": action, "ok": False, "error": msg})
+                self._log("direct_tool_error", step=step + 1, action=name, error=msg)
+                continue
+            self._log("direct_tool_result", step=step + 1, action=name, result=result)
+            if independent and isinstance(result, dict):
+                result = {k: result[k] for k in DIRECT_D_RESULT_KEYS if k in result}
+            history.append({"step": step + 1, "action": action, "ok": True, "result": result})
+        return {"ok": False, "terminal": True, "error": "直控步数或时间预算耗尽", "steps": history}
+
+    def _dispatch(self, name: str, action: dict, task: dict) -> dict:
+        kind, params = action["action"], action["params"]
+        if kind == "give_up":
+            return {"ok": False, "terminal": True, "reason": params.get("reason") or action.get("reason")}
+        if kind == "direct_control" and "direct_control" not in self._action_menu():
+            return self._invalid(name, "条件 e 不使用直控：direct_control 不可用", allowed=sorted(self._action_menu()))
+        if kind == "direct_control":
+            goal = params.get("goal") or f"{self.plan.get('instruction') or '完成当前任务'}；当前物体：{name}"
+            outcome = self._direct(goal, params.get("max_steps"), params.get("time_budget_s"))
+            if not outcome.get("safety"):
+                self._home_if_free("after_direct_control")     # 直控结束后机械臂停在 Agent 最后移到的位置：空载时回 home
+            if outcome.get("ok") or outcome.get("safety") or outcome.get("gave_up"):
+                return outcome
+            # 直控没有完成（步数 / 时间用完）：作为带类型失败反馈给 Agent，在调用预算内重新决策
+            msg = outcome.get("error") or "直控没有完成"
+            return dict(outcome, terminal=False, failure={
+                "name": name, "kind": "agent", "failure_type": "direct_control_incomplete", "terminal": False, "error": msg,
+                "details": {"error": msg, "steps": [{"action": (h_.get("action") or {}).get("action"), "ok": h_.get("ok", True),
+                                                     "error": h_.get("error")} for h_ in (outcome.get("steps") or [])[-DIRECT_FEEDBACK_STEPS:]]}})
+        current = copy.deepcopy(task)
+        if kind == "change_slot":
+            if params.get("place_in") is not None:
+                current["place_in"] = params["place_in"]
+                if params.get("slot") is None:
+                    current.pop("slot", None)
+            if params.get("slot") is not None:
+                current["slot"] = params["slot"]
+            current.pop("vla", None)
+        elif kind in ("operation_skill", "vla_skill"):
+            if not self.allow_vla:
+                return self._invalid(name, "本次实验不使用 VLA：operation_skill 不可用", allowed=sorted(self._action_menu()))
+            current["vla"] = params.get("skill") or params.get("vla")
+            current.pop("slot", None)
+            if params.get("place_in") is not None:
+                current["place_in"] = params["place_in"]
+        elif kind == "replan":
+            task_patch = params.get("task") or {}
+            if set(task_patch) - tp.TASK_KEYS:
+                return self._invalid(name, f"replan.task 含未知字段 {sorted(set(task_patch) - tp.TASK_KEYS)}",
+                                     allowed=ACTION_FIELDS["replan.task"])
+            if task_patch.get("vla") and not self.allow_vla:
+                return self._invalid(name, "本次实验不使用 VLA：replan.task 不能写 vla", allowed=sorted(self._action_menu()))
+            why_up = self._upright_against_rule(name, dict(current, **task_patch), task_patch)
+            if why_up:
+                return self._invalid(name, why_up)
+            current.update(task_patch)
+            obj_patch = params.get("object") or {}
+            if set(obj_patch) - tp.OBJECT_KEYS:
+                return self._invalid(name, f"replan.object 含未知字段 {sorted(set(obj_patch) - tp.OBJECT_KEYS)}",
+                                     allowed=ACTION_FIELDS["replan.object"])
+            if "point" in obj_patch:
+                pt = obj_patch["point"]
+                if not (isinstance(pt, (list, tuple)) and len(pt) == 2 and all(isinstance(v, (int, float)) and 0 <= v <= gp.NORM_SCALE for v in pt)):
+                    return self._invalid(name, f"replan.object.point 须为当前头部图像（1000×1000）上的 0–1000 坐标 [x, y]，收到 {pt!r}")
+                w, h = gp.HEAD_SIZE
+                obj_patch = dict(obj_patch, point=[min(round(pt[0] * w / gp.NORM_SCALE), w - 1), min(round(pt[1] * h / gp.NORM_SCALE), h - 1)])
+            for obj in self.plan["objects"]:
+                if obj["name"] == name:
+                    obj.update(obj_patch)
+                    break
+        elif kind == "move_blocker":
+            return self._move_blocker(name, current, params)
+        else:
+            return self._invalid(name, f"未知恢复动作 {kind}", allowed=sorted(self._action_menu()))
+        self.current_tasks[name] = copy.deepcopy(current)
+        return self._retry(name, current)
+
+    def _recover(self, name: str, failure: dict) -> bool:
+        """终止失败交给 Agent（b：本轮 Code 返回后；e：首次带类型失败）。Agent 的动作未成功时（含动作本身无效），把结果作为新的
+        带类型失败反馈给 Agent、在调用预算内再次决策；give_up、安全停止、Agent 不可用时终止。"""
+        task = self._task(name)
+        attempts: list = []
+        while self.call_counts.get(name, 0) < self.max_calls_per_item:
+            obs = self._observe()
+            action = self._decide(obs, name, failure, task, attempts)
+            if action is None:
+                self._log("recovery_end", name=name, ok=False, reason="agent_unavailable")
+                return False
+            # Agent 的决策先记入失败历史（排在它引起的 Code 执行之前），执行后补上结果
+            entry = {"source": "agent", "call": self.call_counts.get(name, 0), "action": action.get("action"),
+                     "params": action.get("params"), "reason": action.get("reason")}
+            self.failure_history.setdefault(name, []).append(entry)
+            outcome = self._dispatch(name, action, task)
+            entry.update(ok=bool(outcome.get("ok")), error=outcome.get("error") or (outcome.get("failure") or {}).get("error"),
+                         failure_type=(outcome.get("failure") or {}).get("failure_type"))
+            self._log("recovery_action_result", name=name, action=action["action"], ok=outcome.get("ok"),
+                      error=outcome.get("error"), failure=outcome.get("failure"))
+            if outcome.get("ok"):
+                self.completed.add(name)
+                if action["action"] == "direct_control":
+                    self.moved[name] = None
+                self._log("recovery_end", name=name, ok=True)
+                return True
+            if outcome.get("terminal"):
+                self._log("recovery_end", name=name, ok=False, reason=outcome.get("error") or outcome.get("reason"))
+                return False
+            failure = outcome.get("failure") or failure
+            attempts.append({"call": self.call_counts.get(name, 0), "action": action.get("action"), "params": action.get("params"),
+                             "reason": action.get("reason"), "ok": False, "error": outcome.get("error") or failure.get("error"),
+                             "failure_type": failure.get("failure_type")})
+            if self.call_counts.get(name, 0) < self.max_calls_per_item:
+                self._log("recovery_reintervene", name=name, calls=self.call_counts.get(name, 0), max_calls=self.max_calls_per_item,
+                          failure_type=failure.get("failure_type"), error=outcome.get("error") or failure.get("error"))
+            task = self._task(name)
+        self._log("recovery_end", name=name, ok=False, reason="agent_call_budget_exhausted")
+        return False
+
+    def _batch_messages(self, obs: dict, remaining: list, failures: dict) -> list:
+        """条件 b 整体重新规划（_recover_all）的消息：全部物体与任务的状态、各剩余物体的失败原因与此前的内部尝试、容器格位的占用、
+        机器人状态与三路图像。"""
+        objs = []
+        for o in self.plan["objects"]:
+            o2 = copy.deepcopy(o)
+            if isinstance(o2.get("point"), (list, tuple)) and len(o2["point"]) == 2:
+                o2["point"] = self._to_norm(o2["point"])
+            objs.append(o2)
+        tasks = [copy.deepcopy(self.current_tasks.get(t["pick"], t)) for t in self.plan["tasks"]]
+        payload = {
+            "instruction": self.plan.get("instruction"), "objects": objs, "tasks": tasks, "remaining": remaining,
+            "task_status": self._task_status(None), "robot_state": obs["state"], "containers": self._containers(),
+            "skill_cards": {"code_policy": CODE_CARD, **({"vla": self._skill_cards().get("vla")} if self.allow_vla else {})},
+            "action_menu": BATCH_ACTION_MENU, "action_fields": ACTION_FIELDS, "action_field_guide": FIELD_GUIDE,
+            "coordinates": ("头部图像以 1000×1000 发送；objects[].point 与 replan_all.objects[].point 都是该图上的 0–1000 坐标 [x, y]（原点左上，"
+                            "x 向右、y 向下）。objects[].point 是最近一次登记的位置，物体可能已被移动：给出 point 时按当前头部图像重新确定。"
+                            "失败说明文字中的“头部图像像素”指 1280×960 原图"),
+            "intervention": {"this_call": 1, "max": BATCH_INTERVENTIONS,
+                             "note": ("这是本次任务唯一一次介入：程序已按原计划（含内部的重试、换臂、顶 / 侧抓切换）处理完桌面上的全部物体，"
+                                      "remaining 中的物体仍没有放入。请依据图像与失败原因整体重新规划这些物体；程序按你的计划对每件物体再抓取一次"
+                                      "（不再重试、不换臂），再失败即为任务失败，不再询问")},
+        }
+        if self.message_mode == "typed":
+            payload["failures"] = {n: {"failure": failures.get(n), "failure_history": self.failure_history.get(n, [])} for n in remaining}
+        else:
+            payload["failures"] = {n: {"failure": {"stopped": True}} for n in remaining}
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        content = [{"type": "text", "text": "只输出一个 JSON：{action, params, reason}。action 为 replan_all 或 give_up。\n" + text}]
+        for cam in CAMERAS:
+            raw = (obs["files"].get(cam) or {}).get("raw")
+            if raw:
+                content.append({"type": "text", "text": cam + ("（1000×1000，坐标 0–1000）" if cam == "head" else "")})
+                size = gp.MODEL_HEAD_SIZE if cam == "head" else None
+                content.append({"type": "image_url", "image_url": {"url": gp.image_url(Path(raw), size=size), "detail": "high"}})
+        return [{"role": "system", "content": ("你是 SAIL 的整体重新规划器。程序已按原计划执行完毕，部分物体没有放入。依据图像、各物体的失败原因与容器占用，"
+                                               "为剩余物体给出新的整体计划（顺序、目标格、立起与否、感知与抓取提示），只输出 JSON，不输出 Markdown。"
+                                               "params 只用 action_menu 与 action_fields 列出的字段，取值按 action_field_guide；只有确认剩余物体都无法放入时"
+                                               "才选 give_up。JSON 的引号、冒号、逗号一律用半角 ASCII 字符。")},
+                {"role": "user", "content": content}]
+
+    def _batch_plan(self, params: dict, remaining: list) -> tuple:
+        """replan_all 的参数 → (新的 tasks 列表, 放弃的物体, 被忽略的字段说明)。无效的条目不执行、记入说明，其余照常采用（唯一的一次介入
+        不因个别字段无效而作废）。没有列出的剩余物体按原任务再执行。"""
+        notes, rem = [], set(remaining)
+        names = {o["name"] for o in self.plan["objects"]}
+        for patch in params.get("objects") or []:
+            if not isinstance(patch, dict) or patch.get("name") not in names:
+                notes.append(f"objects 中无效的条目 {patch!r}")
+                continue
+            bad = set(patch) - tp.OBJECT_KEYS
+            p2 = {k: v for k, v in patch.items() if k in tp.OBJECT_KEYS and k != "name"}
+            if bad:
+                notes.append(f"{patch['name']}：忽略未知字段 {sorted(bad)}")
+            if "point" in p2:
+                pt = p2["point"]
+                if isinstance(pt, (list, tuple)) and len(pt) == 2 and all(isinstance(v, (int, float)) and 0 <= v <= gp.NORM_SCALE for v in pt):
+                    w, h = gp.HEAD_SIZE
+                    p2["point"] = [min(round(pt[0] * w / gp.NORM_SCALE), w - 1), min(round(pt[1] * h / gp.NORM_SCALE), h - 1)]
+                else:
+                    notes.append(f"{patch['name']}：忽略无效的 point {pt!r}")
+                    p2.pop("point")
+            for obj in self.plan["objects"]:
+                if obj["name"] == patch["name"]:
+                    obj.update(p2)
+        skip = [n for n in (params.get("skip") or []) if n in rem]
+        new_tasks, seen = [], set()
+        for t in params.get("tasks") or []:
+            if not isinstance(t, dict) or t.get("pick") not in rem or t["pick"] in seen or t["pick"] in skip:
+                notes.append(f"tasks 中无效或重复的条目 {t!r}（只能规划 remaining 中的物体）")
+                continue
+            base = copy.deepcopy(self._task(t["pick"]))
+            patch = {k: v for k, v in t.items() if k in tp.TASK_KEYS and k != "pick"}
+            if set(t) - tp.TASK_KEYS:
+                notes.append(f"{t['pick']}：忽略未知字段 {sorted(set(t) - tp.TASK_KEYS)}")
+            if patch.get("vla") and not self.allow_vla:
+                notes.append(f"{t['pick']}：本次实验不使用 VLA，忽略 vla")
+                patch.pop("vla")
+            if patch.get("place_in") is not None and patch.get("slot") is None:
+                base.pop("slot", None)
+            why_up = self._upright_against_rule(t["pick"], dict(base, **patch), patch)
+            if why_up:
+                notes.append(f"{t['pick']}：{why_up}，忽略 upright")
+                patch.pop("upright", None)
+            base.update(patch)
+            new_tasks.append(base)
+            seen.add(t["pick"])
+        for n in remaining:                                  # 没有列出、也没有放弃的剩余物体：按原任务再执行
+            if n not in seen and n not in skip:
+                new_tasks.append(copy.deepcopy(self._task(n)))
+        return new_tasks, skip, notes
+
+    def _recover_all(self, events: list) -> None:
+        """条件 b：初次执行后整体重新规划一次（见 BATCH_INTERVENTIONS），按新计划以 BATCH_RECOVERY_MODE 再执行一次；之后仍没有放入的
+        物体记为终止失败。Agent 不可用、give_up 或计划无效时剩余物体都记为终止失败。"""
+        names = [t["pick"] for t in self.plan["tasks"]]
+        remaining = [n for n in names if n not in self.completed]
+        if not remaining:
+            return
+        failures = {f["name"]: f for f in events if f.get("name")}
+        self.call_counts["replan_all"] = self.call_counts.get("replan_all", 0) + 1
+        obs = self._observe()
+        self._log("recovery_batch_start", remaining=remaining)
+        t0 = time.time()
+        try:
+            action, meta = self.agent.decide(self._batch_messages(obs, remaining, failures))
+        except (SailError, OSError) as exc:
+            self._log("agent_unavailable", name="replan_all", error=str(exc), seconds=round(time.time() - t0, 3))
+            self.terminal_failed.update(remaining)
+            self._log("recovery_end", name="replan_all", ok=False, reason="agent_unavailable")
+            return
+        self._log("agent_action", name="replan_all", action=action, message_mode=self.message_mode,
+                  seconds=round(time.time() - t0, 3), **meta)
+        for n in remaining:
+            self.failure_history.setdefault(n, []).append({"source": "agent", "call": 1, "action": action.get("action"),
+                                                           "params": action.get("params"), "reason": action.get("reason")})
+        if action.get("action") != "replan_all":
+            self.terminal_failed.update(remaining)
+            self._log("recovery_end", name="replan_all", ok=False,
+                      reason=action.get("reason") if action.get("action") == "give_up" else f"无效的动作 {action.get('action')!r}")
+            return
+        tasks, skip, notes = self._batch_plan(action.get("params") or {}, remaining)
+        for t in tasks:
+            self.current_tasks[t["pick"]] = copy.deepcopy(t)
+        self.terminal_failed.update(skip)
+        if notes:
+            self._log("recovery_batch_notes", notes=notes)
+        if not tasks:
+            self._log("recovery_end", name="replan_all", ok=False, reason="新计划中没有要执行的物体", skipped=skip)
+            return
+        plan = copy.deepcopy(self.plan)
+        plan["objects"] = self._objects()
+        plan["tasks"] = tasks
+        errors = tp.validate(plan) + tp.unsupported(plan)
+        if errors:
+            self.terminal_failed.update(t["pick"] for t in tasks)
+            self._log("recovery_end", name="replan_all", ok=False, reason="新计划格式错误：" + "；".join(errors))
+            return
+        try:
+            result = self._execute(plan, BATCH_RECOVERY_MODE)
+        except SailError as exc:
+            self.terminal_failed.update(t["pick"] for t in tasks)
+            self._log("recovery_end", name="replan_all", ok=False, reason=str(exc))
+            return
+        left = [t["pick"] for t in tasks if t["pick"] not in self.completed]
+        self.terminal_failed.update(left)
+        for n in names:
+            if n in self.completed:
+                self.terminal_failed.discard(n)
+        self._log("recovery_end", name="replan_all", ok=not left, completed=[t["pick"] for t in tasks if t["pick"] in self.completed],
+                  failed=left, skipped=skip, error=result.get("error"))
+
+    def _finish(self, **extra) -> dict:
+        names = [t["pick"] for t in self.plan.get("tasks") or []]
+        out = {"trial_id": self.trial_id, "layout_id": self.layout_id, "condition": self.condition, "message_mode": self.message_mode,
+               "vla_monitor": self.vla_monitor, "vla_monitor_interval_s": self.vla_monitor_interval_s,
+               "vla_monitor_calls": self.vla_monitor_calls, "vla_final_calls": self.vla_final_calls,
+               "vla_monitor_takeovers": self.vla_monitor_takeovers,
+               "completed": [n for n in names if n in self.completed], "failed": sorted(self.terminal_failed),
+               "remaining": [n for n in names if n not in self.completed and n not in self.terminal_failed],
+               "agent_calls": dict(self.call_counts), "log": str(self.log_path), **extra}
+        (self.out / "summary.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
+        self._log("run_end", completed=out["completed"], failed=out["failed"], remaining=out["remaining"],
+                  agent_calls=out["agent_calls"])
+        self._flush_notes()
+        return out
+
+    def run(self) -> dict:
+        self._log("run_start", instruction=self.plan.get("instruction"), plan=self.plan,
+                  agent_model=getattr(self.agent, "model", None), message_mode=self.message_mode, execute=self.execute,
+                  vla_monitor=self.vla_monitor, vla_monitor_interval_s=self.vla_monitor_interval_s)
+        if self.plan_timing:                     # VLM 生成 plan 的耗时（运行前完成），网页计入 LLM 思考耗时
+            self._log("plan_generation", seconds=self.plan_timing.get("seconds"), model=self.plan_timing.get("model"),
+                      attempts=self.plan_timing.get("attempts"))
+        if self.condition == "d":
+            if not self.execute:
+                return self._finish(note="全程直控需要 --execute；未调用模型或机械臂")
+            outcome = self._direct(self.plan.get("instruction") or "完成用户指令", independent=True)
+            if outcome.get("ok"):
+                self.completed.update(t["pick"] for t in self.plan["tasks"])
+            else:
+                self.terminal_failed.update(t["pick"] for t in self.plan["tasks"])
+            return self._finish(direct=outcome)
+        initial = self._execute(self.plan)
+        if self.condition == "a":
+            self.terminal_failed.update(f["name"] for f in self._events(initial) if f.get("name"))
+            return self._finish(initial=initial)
+        if not self.execute:
+            return self._finish(initial=initial)
+        if self.condition == "b" and self.agent_scope == "batch":
+            # 条件 b：整体重新规划一次（_recover_all）。夹着物体停下时（安全停止）不介入
+            runtime_error = initial.get("error")
+            if isinstance(runtime_error, dict) and runtime_error.get("holding"):
+                name = runtime_error.get("name")
+                if name in {t["pick"] for t in self.plan["tasks"]} and name not in self.completed:
+                    self.terminal_failed.add(name)
+                self._log("safety_stop", error=runtime_error)
+            else:
+                self._recover_all(self._events(initial))
+            self._home_if_free("run_end")
+            return self._finish()
+        rounds = 0
+        while rounds <= len(self.plan["tasks"]):
+            rounds += 1
+            result = self.history[-1]
+            events = self._events(result)
+            if not events:
+                break
+            runtime_error = result.get("error")
+            if isinstance(runtime_error, dict) and runtime_error.get("holding"):
+                name = runtime_error.get("name")
+                if name in {t["pick"] for t in self.plan["tasks"]} and name not in self.completed:
+                    self.terminal_failed.add(name)
+                self._log("safety_stop", error=runtime_error)
+                break
+            task_names = {t["pick"] for t in self.plan["tasks"]}
+            if any(failure.get("name") not in task_names for failure in events):
+                self._log("executor_error_without_task", events=events)
+                break
+            for failure in events:
+                name = failure["name"]
+                if name in self.completed or name in self.terminal_failed:
+                    continue
+                if not self._recover(name, failure):
+                    self.terminal_failed.add(name)
+            names = [t["pick"] for t in self.plan["tasks"]]
+            remaining = [n for n in names if n not in self.completed and n not in self.terminal_failed]
+            if not remaining:
+                break
+            next_plan = copy.deepcopy(self.plan)
+            next_plan["objects"] = self._objects()
+            next_plan["tasks"] = [copy.deepcopy(t) for t in self.plan["tasks"] if t["pick"] in remaining]
+            result = self._execute(next_plan)
+            if not self._events(result) and not result.get("completed"):
+                break
+        self._home_if_free("run_end")
+        return self._finish()
+
+
+def main() -> int:
+    ap = gp.zh_parser(__doc__)
+    ap.add_argument("--plan", type=Path, required=True, help="plan.json 路径（条件 d 只需含 instruction）")
+    ap.add_argument("--condition", choices=CONDITIONS, required=True,
+                    help="实验条件：a 仅内部恢复；b 内部恢复后调用 Agent；d 全程直控；e 首次带类型失败即调用 Agent")
+    ap.add_argument("--config", type=Path, default=gp.DEFAULT_AGENT_CONFIG,
+                    help=f"Agent 配置文件（不含 key，只写 api_key_env；缺省 {gp.DEFAULT_AGENT_CONFIG}）")
+    ap.add_argument("--model", help="视觉模型 ID；缺省取 Agent 配置，条件 b/d/e 且 --execute 时必须有")
+    ap.add_argument("--message-mode", choices=MESSAGE_MODES, default="typed",
+                    help="失败消息格式：typed（缺省，带失败类型与结构化细节）；untyped 仅用于显式的真机消融")
+    ap.add_argument("--execute", action="store_true", help="实际下发运动；缺省只规划，不调用恢复 Agent")
+    ap.add_argument("--sock", default=rbctl.SOCK, help=f"rb_server 的 unix socket（缺省 {rbctl.SOCK}）")
+    ap.add_argument("--timeout", type=float, default=1800.0, help="单条 rb_server 指令的应答等待上限 s（缺省 1800）")
+    ap.add_argument("--out", type=Path, help="事件日志与产物目录（缺省 <仓库>/logs/sail/<trial_id>）")
+    ap.add_argument("--speed", type=float, help="带载段速度比例（传给 do 的 speed；缺省由 rb_server 决定）")
+    ap.add_argument("--max-calls-per-item", type=int, default=None,
+                    help="每件物体的 Agent 调用上限：缺省 e 为 1、b 的 --agent-scope item 为 2（b 缺省的整体重新规划不使用该项）")
+    ap.add_argument("--agent-scope", choices=AGENT_SCOPES, default="batch",
+                    help="条件 b 的 Agent 介入方式：batch（缺省）初次执行后整体重新规划一次，按新计划每件再抓一次；item 逐件介入（旧方式）")
+    ap.add_argument("--direct-max-steps", type=int, default=30, help="直控的最大步数（缺省 30）")
+    ap.add_argument("--direct-time-budget-s", type=float, default=900.0, help="直控的时间预算 s（缺省 900）")
+    ap.add_argument("--vla-monitor", dest="vla_monitor", action="store_true", default=False,
+                    help="VLA 激活期间开启周期 Agent 图像监测（实验二 V1）")
+    ap.add_argument("--no-vla-monitor", dest="vla_monitor", action="store_false",
+                    help="不做周期监测（实验二 V0，缺省）：VLA 结束后由 Agent 作一次完成判定")
+    ap.add_argument("--vla-monitor-interval-s", type=float, default=5.0, help="周期监测的触发间隔 Δv s（缺省 5）")
+    ap.add_argument("--allow-vla", dest="allow_vla", action="store_true", default=True,
+                    help="Agent 的恢复动作可选择 VLA 技能（operation_skill；缺省）")
+    ap.add_argument("--no-allow-vla", dest="allow_vla", action="store_false",
+                    help="实验一（不使用 VLA）：动作表与技能卡片不含 VLA，Agent 选择 VLA 判为无效动作")
+    ap.add_argument("--trial-id", help="实验编号（缺省 <时间>_<条件>）；同一编号的各次 do 续写到同一条任务记录")
+    ap.add_argument("--layout-id", help="布局编号，写入事件日志")
+    ap.add_argument("--base-url", help="OpenAI 兼容网关地址；缺省取 Agent 配置")
+    ap.add_argument("--api-key-env", help="保存 API key 的环境变量名；缺省取 Agent 配置（不接受明文 key）")
+    args = ap.parse_args()
+    config = gp.load_agent_config(args.config)
+    args.model = args.model or config["model"] or None
+    args.base_url = args.base_url or config["base_url"]
+    args.api_key_env = args.api_key_env or config["api_key_env"]
+    plan = json.loads(args.plan.read_text(encoding="utf-8"))
+    # generate_plan 写在 plan 旁边的耗时记录（plan.timing.json）：VLM 生成 plan 的 LLM 思考耗时
+    timing_path = args.plan.with_suffix(".timing.json")
+    try:
+        plan_timing = json.loads(timing_path.read_text(encoding="utf-8")) if timing_path.is_file() else None
+    except (OSError, json.JSONDecodeError):
+        plan_timing = None
+    agent = None
+    if args.condition != "a" and args.execute:
+        if not args.model:
+            ap.error("条件 b/d/e 实际执行需要 --model")
+        agent = OpenAIAgent(args.model, args.base_url, args.api_key_env, thinking=config["thinking"])
+    runner = SailRunner(plan, args.condition, agent=agent, transport=SocketTransport(args.sock, args.timeout),
+                        out=args.out, execute=args.execute, message_mode=args.message_mode, speed=args.speed,
+                        max_calls_per_item=args.max_calls_per_item, agent_scope=args.agent_scope, direct_max_steps=args.direct_max_steps,
+                        direct_time_budget_s=args.direct_time_budget_s, vla_monitor=args.vla_monitor,
+                        vla_monitor_interval_s=args.vla_monitor_interval_s, trial_id=args.trial_id,
+                        layout_id=args.layout_id, plan_timing=plan_timing, allow_vla=args.allow_vla)
+    try:
+        out = runner.run()
+    except (SailError, OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

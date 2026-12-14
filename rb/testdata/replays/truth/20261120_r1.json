@@ -1,0 +1,134 @@
+{
+ "id": "20261120_r1",
+ "title": "2026-11-20 09:55 托盘：桌面 6 件（含纸巾包）放进 tray7（实机放入 3 件，耗时 868 s）",
+ "objects": {
+  "bottle": {
+   "shape": "cylinder",
+   "size": [
+    0.065,
+    0.065,
+    0.177
+   ]
+  },
+  "blue_case": {
+   "shape": "box",
+   "size": [
+    0.16,
+    0.069,
+    0.04
+   ]
+  },
+  "grey_case": {
+   "shape": "box",
+   "size": [
+    0.161,
+    0.062,
+    0.033
+   ]
+  },
+  "tv_remote": {
+   "shape": "box",
+   "size": [
+    0.2,
+    0.048,
+    0.02
+   ]
+  },
+  "slim_remote": {
+   "shape": "box",
+   "size": [
+    0.145,
+    0.035,
+    0.013
+   ]
+  },
+  "tissue": {
+   "shape": "box",
+   "size": [
+    0.09,
+    0.06,
+    0.16
+   ]
+  }
+ },
+ "actual": {
+  "completed": [
+   "blue_case",
+   "grey_case",
+   "tv_remote"
+  ],
+  "slots": {
+   "blue_case": 2,
+   "grey_case": 4,
+   "tv_remote": 0
+  },
+  "notes": [
+   "slim_remote：按粗定位求接近路径失败（右臂抓取位不可达 / 指尖与侧面重叠不足），未抓取",
+   "blue_case 立起放进格 2（最大的格，纸巾包唯一放得进的格）",
+   "bottle：格 5 / 4 / 1 / 3 依次重试均不可达，规划耗时 365 s",
+   "grey_case：格 0 的 15 种组合不通过后改放格 4，耗时 159 s",
+   "tissue：头部粗略占地 4.8 × 0.6 cm（实际约 9 × 6 cm 立放），闭环估计 9.7 × 3.8 cm；夹取失败，耗时 197 s",
+   "tv_remote：搬运关节变化合计 402°"
+  ],
+  "seconds": 867.6
+ },
+ "expect": {
+  "completed": [
+   "bottle",
+   "blue_case",
+   "grey_case",
+   "tv_remote",
+   "slim_remote",
+   "tissue"
+  ],
+  "slots": {
+   "tissue": [
+    5
+   ],
+   "bottle": [
+    6
+   ]
+  },
+  "max_seconds": 300
+ },
+ "known_defects": [
+  {
+   "check": "completed",
+   "object": "bottle",
+   "reason": "待核实（各次运行的失败原因不同）：回放中圆形物体的直径取头部粗略占地 8.0 cm（实机 6.4 cm，合成头部掩码偏大），没有放得进的空格；或当前位置 → 抓取位的关节插补路径偏离直线过大、抓取段不通过；实机为格 5 / 4 / 1 / 3 依次不可达，规划 365 s"
+  },
+  {
+   "check": "completed",
+   "object": "blue_case",
+   "reason": "回放与实机不同：实机立起放进格 2；回放中抓取位的手指进入相邻的 tv_remote（两件相距约 9 cm，位置取各自的闭环估计）"
+  },
+  {
+   "check": "completed",
+   "object": "grey_case",
+   "reason": "实机同类：释放位 → 下放位与相邻物体干涉，规划预算耗尽（实机格 0 的 15 种组合不通过后改放格 4，耗时 159 s）"
+  },
+  {
+   "check": "completed",
+   "object": "tv_remote",
+   "reason": "回放与实机不同：实机放进格 0（搬运关节变化合计 402°）；回放中抬起位（TCP 高 39.5 cm）不可达"
+  },
+  {
+   "check": "completed",
+   "object": "slim_remote",
+   "reason": "实机同类（实机在执行时失败）：右臂按粗定位求不出预抓取位——倾斜姿态的指尖与薄物体侧面重叠不足，竖直姿态的抓取位不可达。2026-11-20 起只规划阶段的预检（poses.grasp_plannable）即判为不可达，列入 skipped，不再执行"
+  },
+  {
+   "check": "slot",
+   "object": "tissue",
+   "reason": "实机同类：纸巾包的闭环估计为 9.7 × 3.8 cm（实际约 9 × 6 cm），选了格 0；应放进格 2"
+  },
+  {
+   "check": "total_time",
+   "reason": "多件物体各自耗尽规划预算后失败并重试，整轮超过 300 s（实机 868 s）"
+  },
+  {
+   "check": "collision",
+   "reason": "松开时手指与纸巾包接触约 5 mm（纸巾包是软物体，合成世界按刚体处理）"
+  }
+ ]
+}

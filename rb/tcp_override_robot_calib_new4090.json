@@ -1,0 +1,5 @@
+{
+ "_note": "new_4090 用 robot_calib 导出的标定（calib/calibration_robot_calib_20261201_1420.yaml，不含 TCP）时的 TCP（法兰系，m）：取 mhy 的 gripper-tcp.json link7_T_tcp，与此前两份标定的 TCP 相同。启动时用 --tcp 指定。",
+ "left": [0.175, 0.0, -0.0235],
+ "right": [0.175, 0.0, -0.0235]
+}
